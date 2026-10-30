@@ -31,6 +31,7 @@ parsers then turn the logs into the same result model.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -43,6 +44,7 @@ from contextlib import suppress
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Literal
 
 from ffpuppet.helpers import SANDBOX_ENV_VARS
 
@@ -130,6 +132,51 @@ OPEN_TESTCASE_JS = """
 REMOTE_TYPE_JS = """
   const b = window.gBrowser && window.gBrowser.selectedBrowser;
   if (!b) return {ok: false, why: "no selectedBrowser"};
+  return {
+    ok: true,
+    remoteType: b.remoteType,
+    uri: b.currentURI && b.currentURI.spec,
+  };
+"""
+
+# The Felt UI's own window, for the `felt_ui` attacker position.
+#
+# Felt actors are registered under `MOZ_ENTERPRISE && Services.felt?.isFeltUI()`,
+# true only in this process. The browser Felt *spawns* has isFeltUI() false, so
+# a testcase there gets `NotFoundError: No such JSProcessActor 'FeltProcess'`
+# and the fork's whole actor surface is untestable from it.
+#
+# `felt.xhtml` has no gBrowser, so this is not OPEN_TESTCASE_JS against a
+# different target: it drives `#portal-browser` by id. That element is the
+# captive-portal slot, and loading it this way is not a harness invention --
+# it is what `CaptivePortal.showOverlay` does with a real portal URL, including
+# the private browsing id on the null principal, without which the origin
+# attributes do not match the docshell and the document does not land where a
+# portal page lands. The id is read from FeltCommon rather than hardcoded so a
+# change in the fork carries over.
+#
+# `#browser` is deliberately untouched: it holds the console sign-in document,
+# and replacing it ends the session this tool just established.
+OPEN_TESTCASE_IN_FELT_UI_JS = """
+  const browser = document.getElementById("portal-browser");
+  if (!browser) return {ok: false, why: "no #portal-browser in the Felt UI"};
+  const { FeltCommon } = ChromeUtils.importESModule(
+    "chrome://felt/content/FeltCommon.sys.mjs"
+  );
+  const pane = document.querySelector(".felt-login__portal");
+  if (pane) pane.classList.remove("is-hidden");
+  browser.fixupAndLoadURIString(arguments[0], {
+    triggeringPrincipal: Services.scriptSecurityManager.createNullPrincipal({
+      privateBrowsingId: FeltCommon.PRIVATE_BROWSING_ID,
+    }),
+  });
+  return {ok: true, privateBrowsingId: FeltCommon.PRIVATE_BROWSING_ID};
+"""
+
+# REMOTE_TYPE_JS's reading, against the portal browser.
+FELT_UI_REMOTE_TYPE_JS = """
+  const b = document.getElementById("portal-browser");
+  if (!b) return {ok: false, why: "no #portal-browser"};
   return {
     ok: true,
     remoteType: b.remoteType,
@@ -378,6 +425,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     policies: dict[str, object] | None = None,
     dlp_wasm: Path | None = None,
     enable_sandbox: bool = False,
+    attacker_process: Literal["spawned", "felt_ui"] = "spawned",
     asan_options: dict[str, str | int | bool] | None = None,
 ) -> BrowserCrashInfo:
     """Run a testcase in the browser a real Felt sign-in spawns.
@@ -450,6 +498,36 @@ async def felt_browser_evaluator(  # pragma: no cover
             boundary -- the fork's own code -- and supports nothing about
             matching behaviour. Which module was served is recorded in
             `log_stdout_session.txt`; say so in any finding that depends on it.
+        attacker_process: Which browser the testcase is loaded into, and so
+            which process your attacker occupies.
+
+            `spawned` (default) is the browser Felt launches after sign-in --
+            ordinary browsing, and the right position for anything a user
+            reaches by visiting a site.
+
+            `felt_ui` loads it into the Felt UI's own `#portal-browser`
+            instead. That matters because the Felt actors -- `FeltProcess`,
+            `FeltWindow`, `FeltErrorWindow`, `ContextMenu` -- are registered
+            under `Services.felt?.isFeltUI()`, true only in the Felt UI
+            process. From `spawned`, `getActor("FeltProcess")` raises
+            `NotFoundError` and the fork's actor surface cannot be tested at
+            all; a clean result from there says nothing about it.
+
+            This is a real position, not a harness contrivance. The same
+            `#portal-browser`, loaded the same way, is where
+            `CaptivePortal.showOverlay` puts a captive portal page -- content
+            the fork's own comment calls "untrusted third-party content". The
+            enterprise's SSO/IdP page and anything reachable from it also
+            render in that tree. So a finding here has a precondition worth
+            stating (the document shares a process tree with the console
+            session) but not an exotic one: a hotel network's portal page
+            qualifies.
+
+            `FeltProcess` is a JSProcessActor with no URL match, so it is
+            addressable from any content process in that tree.
+            `FeltWindowChild` additionally requires the SSO-callback URL
+            match -- note that pattern drops the port, so the console host at
+            any port satisfies it.
         enable_sandbox: Leave the sandbox enabled in the spawned browser. Same
             name, type and default as `browser_evaluator`'s, and the same
             seven `MOZ_DISABLE_*_SANDBOX` variables, so a testcase moves
@@ -510,9 +588,42 @@ async def felt_browser_evaluator(  # pragma: no cover
     # marionette.port is a pref, not a command-line flag -- `--marionette` only
     # switches the server on. The spawned browser gets its own port from the
     # console's extra_prefs (marionette.port = 0), so the two cannot collide.
+    #
+    # `should_not_close_window` is what makes attacker_process="felt_ui"
+    # possible at all. On a successful sign-in the Felt parent sends
+    # `FeltParent:TransitionFeltToBackground`, and `Felt.sys.mjs` answers it
+    # with `enterLastWindowClosingSurvivalArea()` + `closeWindow()` -- the
+    # process survives but the window, and with it the chrome document holding
+    # `#portal-browser`, is destroyed. Every `felt_ui` call then died on
+    # "no such window: Browsing context has been discarded".
+    #
+    # `closeWindow()` checks this pref first and returns early -- the fork's
+    # own hook for "tests need to run code on FELT while Browser is running",
+    # which is exactly this. It must go in the Felt UI's *own* profile: the
+    # `prefs` parameter travels through the console's config response, which
+    # only the spawned browser fetches, so it cannot reach this process.
+    #
+    # Under attacker_process="felt_ui" the caller's prefs have to be written
+    # here as well. They otherwise travel only in the console's config
+    # response, which the *spawned* browser fetches and this process does
+    # not -- so `fuzzing.enabled` never took effect in the Felt UI and
+    # `FuzzingFunctions` was undefined in exactly the document this mode
+    # exists to create. The evaluator still returned crashed:false,
+    # timed_out:false, so a probe that never ran looked like a clean
+    # negative.
+    #
+    # Written for both positions rather than only felt_ui: a pref the caller
+    # asked for should hold wherever its testcase lands, and the spawned
+    # browser gets the same values through the console regardless. They are
+    # already blocklist-checked by `_reject_blocked_prefs` above.
+    extra_user_prefs = "".join(
+        f"user_pref({json.dumps(name)}, {json.dumps(value)});\n"
+        for name, value in (prefs or {}).items()
+    )
     (profile / "user.js").write_text(
         'user_pref("enterprise.log_level", "all");\n'
-        f'user_pref("marionette.port", {felt_port});\n',
+        'user_pref("enterprise.felt_tests.should_not_close_window", true);\n'
+        f'user_pref("marionette.port", {felt_port});\n' + extra_user_prefs,
         encoding="utf-8",
     )
 
@@ -647,6 +758,9 @@ async def felt_browser_evaluator(  # pragma: no cover
             # only starts the navigation that produces it.
             _submit_idp_form(felt_ui, timeout_s=60)
 
+            # The spawned browser is still waited for in both positions: it is
+            # the signal that the session completed, and under `felt_ui` the
+            # target may well be code that only the spawned browser runs.
             port_file = _managed_profile_port_file(
                 home_dir, timeout_s=180, log_dir=log_dir
             )
@@ -654,9 +768,17 @@ async def felt_browser_evaluator(  # pragma: no cover
             child.connect(attempts=60)
             child.new_session()
             child.set_context("chrome")
-            opened = child.execute_script(
-                OPEN_TESTCASE_JS, [server.url_for(entry_point)]
-            )
+
+            if attacker_process == "felt_ui":
+                driver, open_js, probe_js = (
+                    felt_ui,
+                    OPEN_TESTCASE_IN_FELT_UI_JS,
+                    FELT_UI_REMOTE_TYPE_JS,
+                )
+            else:
+                driver, open_js, probe_js = (child, OPEN_TESTCASE_JS, REMOTE_TYPE_JS)
+
+            opened = driver.execute_script(open_js, [server.url_for(entry_point)])
             opened_value = (
                 opened.get("value", opened) if isinstance(opened, dict) else opened
             )
@@ -668,7 +790,7 @@ async def felt_browser_evaluator(  # pragma: no cover
             # or navigating tab legitimately has nothing to report, and losing
             # the result would be worse than losing this detail.
             with suppress(Exception):
-                probed = child.execute_script(REMOTE_TYPE_JS, [])
+                probed = driver.execute_script(probe_js, [])
                 probed = (
                     probed.get("value", probed) if isinstance(probed, dict) else probed
                 )
@@ -717,6 +839,7 @@ async def felt_browser_evaluator(  # pragma: no cover
         f"extra_policies: {sorted(policies or {})}\n"
         f"dlp_wasm_served: {wasm}\n"
         f"enable_sandbox: {enable_sandbox}\n"
+        f"attacker_process: {attacker_process}\n"
         "note: remote_type is the spawned browser's selectedBrowser.remoteType\n"
         "      just after the testcase was opened. A web content process reads\n"
         "      as web or webIsolated=<site>; `file` would mean the testcase was\n"
@@ -749,20 +872,33 @@ def _submit_idp_form(felt_ui: Marionette, timeout_s: float) -> None:
     Raises:
         RuntimeError: The form never appeared.
     """
+    # Restored in `finally` on both paths. The form is in the Felt UI's content
+    # frame, so reaching it needs content context -- but the caller's session is
+    # the Felt UI's, and leaving it in content context breaks anything chrome
+    # that runs afterwards. That was latent until `attacker_process="felt_ui"`
+    # gave the caller a reason to use this session again: the portal load reads
+    # `document.getElementById("portal-browser")` off the *chrome* document, so
+    # in content context it finds nothing, and the sign-in content context it
+    # was left pointing at is discarded once Felt navigates on. Those are the
+    # "no #portal-browser in the Felt UI" and "no such window / Browsing
+    # context has been discarded" failures.
     felt_ui.set_context("content")
-    deadline = time.time() + timeout_s
-    last: object = None
-    while time.time() < deadline:
-        result = felt_ui.execute_script(SUBMIT_IDP_JS)
-        value = result.get("value", result) if isinstance(result, dict) else result
-        if isinstance(value, dict) and value.get("ok"):
-            return
-        last = value
-        time.sleep(1)
-    raise RuntimeError(
-        f"the identity-provider form never rendered: {last}."
-        " The Felt UI logs 'SSO login timed out' when this step is missed."
-    )
+    try:
+        deadline = time.time() + timeout_s
+        last: object = None
+        while time.time() < deadline:
+            result = felt_ui.execute_script(SUBMIT_IDP_JS)
+            value = result.get("value", result) if isinstance(result, dict) else result
+            if isinstance(value, dict) and value.get("ok"):
+                return
+            last = value
+            time.sleep(1)
+        raise RuntimeError(
+            f"the identity-provider form never rendered: {last}."
+            " The Felt UI logs 'SSO login timed out' when this step is missed."
+        )
+    finally:
+        felt_ui.set_context("chrome")
 
 
 def _child_responsive(child: Marionette) -> bool:
