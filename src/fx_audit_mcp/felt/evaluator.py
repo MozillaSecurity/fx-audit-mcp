@@ -348,7 +348,7 @@ def _reject_blocked_prefs(prefs: dict[str, str | int | bool] | None) -> None:
 
 def _free_port(start: int = _FELT_UI_PORT_BASE) -> int:
     """A port nothing is listening on, so two runs cannot collide."""
-    import socket  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
+    import socket  # pylint: disable=import-outside-toplevel
 
     for offset in range(200):
         with socket.socket() as sock:
@@ -580,7 +580,7 @@ async def felt_browser_evaluator(  # pragma: no cover
             or an `asan_options` entry is not allowed or malformed.
     """
     # Imported here to keep the module importable without grizzly installed.
-    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
+    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel
         _categorize_logs,
         _crashed_process_fields,
         _extract_crash_pids,
@@ -733,8 +733,18 @@ async def felt_browser_evaluator(  # pragma: no cover
         # channel error" and Marionette never binds. grizzly handles this with
         # its own xvfb display mode, which is unavailable here because the
         # launch is not grizzly's.
+        # `-ac` disables X access control on the server xvfb-run starts.
+        #
+        # Without it the only client that can reach this display is the
+        # browser itself: xvfb-run writes a cookie to a private XAUTHORITY
+        # that nothing else is told about, so an agent driving the browser
+        # with xdotool or XTest gets "Authorization required, but no
+        # authorization protocol specified", and lost the capability.
+        #
+        # Access control buys nothing here: the display is per-session,
+        # on a throwaway server, inside a single-tenant container.
         launcher = (
-            ["xvfb-run", "-a"]
+            ["xvfb-run", "-a", "--server-args=-screen 0 1920x1080x24 -ac"]
             if sys.platform == "linux" and shutil.which("xvfb-run")
             else []
         )
