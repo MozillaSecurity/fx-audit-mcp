@@ -12,6 +12,7 @@ from fx_audit_mcp.felt.console_patch import (
     inject_extra_prefs,
     parse_prefs_env,
     wants_config,
+    wants_dlp_wasm,
 )
 
 # The shape the fork sends, reduced to the field that matters.
@@ -32,6 +33,14 @@ class TestPathMatching:
         assert wants_config(f"{CONFIG_PATH}?cachebust=1")
         assert not wants_config("/api/browser/configuration")
         assert not wants_config("/api/browser/key")
+
+    def test_dlp_wasm_matches_the_versioned_path(self) -> None:
+        """ConsoleClient builds the path from the browser's own version."""
+        assert wants_dlp_wasm(
+            "/api/browser/content-analysis-wasm/update/161.0/20261029052345/0.0.0"
+        )
+        assert not wants_dlp_wasm("/api/browser/content-analysis")
+        assert not wants_dlp_wasm("/api/browser/config")
 
 
 class TestInjectExtraPrefs:

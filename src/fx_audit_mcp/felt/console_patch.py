@@ -23,17 +23,29 @@ if TYPE_CHECKING:
 # this response is the only delivery path.
 CONFIG_PATH = "/api/browser/config"
 
+# ConsoleClient builds this as
+# /api/browser/content-analysis-wasm/update/<version>/<buildID>/0.0.0, so match
+# the stable prefix rather than the whole thing -- the version and build id
+# belong to whatever browser is asking.
+DLP_WASM_PREFIX = "/api/browser/content-analysis-wasm/"
+
 # Env vars carrying per-run configuration to the handler. Env rather than
 # constructor arguments because the handler class is handed to
 # multiprocessing.Process: a fork start method would carry the values anyway,
 # but forkserver and spawn re-import the class and would lose them, and a
 # silently un-applied pref is the failure this whole change exists to fix.
 PREFS_ENV = "FXE_AUDIT_EXTRA_PREFS"
+DLP_WASM_ENV = "FXE_AUDIT_DLP_WASM"
 
 
 def wants_config(path: str) -> bool:
     """Whether a request path is the config endpoint."""
     return path.split("?", 1)[0] == CONFIG_PATH
+
+
+def wants_dlp_wasm(path: str) -> bool:
+    """Whether a request path is the DLP WebAssembly module fetch."""
+    return path.split("?", 1)[0].startswith(DLP_WASM_PREFIX)
 
 
 def inject_extra_prefs(payload: str, prefs: Mapping[str, object]) -> str:
