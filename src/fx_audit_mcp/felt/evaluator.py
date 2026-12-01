@@ -252,9 +252,35 @@ def _require_enterprise_build(firefox_binary: Path) -> None:
     )
 
 
+def _reject_blocked_prefs(prefs: dict[str, str | int | bool] | None) -> None:
+    """Refuse caller prefs named by the FIREFOX_PREF_BLOCKLIST file.
+
+    `browser_evaluator` checks the generated prefs.js; this tool never writes
+    one -- prefs ride to the spawned browser in the console's config response --
+    so the names are checked directly. Without this, a pref rejected by
+    `browser_evaluator` could be set through this tool instead, and the finding
+    built on it would only die later at verification.
+
+    Args:
+        prefs: Caller-supplied prefs for the spawned browser.
+
+    Raises:
+        ValueError: One or more blocked pref names are present.
+    """
+    # Imported here for the same reason as the callers' imports: module scope
+    # would pull in grizzly.
+    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel
+        _load_pref_blocklist,
+    )
+
+    matched = sorted(set(prefs or {}) & set(_load_pref_blocklist()))
+    if matched:
+        raise ValueError(f"Blocked prefs detected: {', '.join(matched)}")
+
+
 def _free_port(start: int = _FELT_UI_PORT_BASE) -> int:
     """A port nothing is listening on, so two runs cannot collide."""
-    import socket  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
+    import socket  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
 
     for offset in range(200):
         with socket.socket() as sock:
@@ -328,6 +354,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     firefox_root: Path,
     timeout: int = 120,
     email: str = "nobody@mozilla.org",
+    prefs: dict[str, str | int | bool] | None = None,
     enable_sandbox: bool = False,
     asan_options: dict[str, str | int | bool] | None = None,
 ) -> BrowserCrashInfo:
@@ -337,12 +364,13 @@ async def felt_browser_evaluator(  # pragma: no cover
     content in a web content process, and is opened with a null triggering
     principal rather than the system principal.
 
-    **How to prove your testcase ran.** `FuzzingFunctions` is not available
-    here: it is gated on `fuzzing.enabled`, and that pref currently cannot
-    reach the browser Felt spawns -- the console's `extra_prefs` is the only
-    delivery path and the fork hardcodes it. So page script cannot announce
-    itself the way it can under `browser_evaluator`. Use the request log
-    instead:
+    **How to prove your testcase ran.** Pass `prefs={"fuzzing.enabled": True}`
+    and `FuzzingFunctions` is available, exactly as under `browser_evaluator`.
+    Prefs reach the spawned browser through the console's `extra_prefs`, which
+    is the only path that works -- Felt chooses that browser's profile, so a
+    profile written here would be the wrong one.
+
+    The request log is the more robust proof, and needs no prefs at all:
 
     - `logs.stdout` contains `log_stdout_requests.txt`, one line per HTTP
       request the testcase made. Have the page fetch a uniquely named
@@ -369,6 +397,13 @@ async def felt_browser_evaluator(  # pragma: no cover
             whose mock console servers this starts.
         timeout: Seconds to let the testcase run once it is open.
         email: Address to sign in with; any address is accepted.
+        prefs: Preferences for the *spawned* browser, delivered through the
+            console's config response. Added to the entries the fork already
+            sends, never replacing them -- `marionette.port` is how this tool
+            attaches to the spawned browser at all. Checked against the
+            `FIREFOX_PREF_BLOCKLIST` file exactly as `browser_evaluator`
+            checks its prefs.js; a match raises ValueError before anything
+            launches, and the caller cannot disable the guard.
         enable_sandbox: Leave the sandbox enabled in the spawned browser. Same
             name, type and default as `browser_evaluator`'s, and the same
             seven `MOZ_DISABLE_*_SANDBOX` variables, so a testcase moves
@@ -399,10 +434,11 @@ async def felt_browser_evaluator(  # pragma: no cover
     Raises:
         FileNotFoundError: The binary does not exist.
         RuntimeError: The session could not be established.
-        ValueError: An `asan_options` entry is not allowed or malformed.
+        ValueError: `prefs` names a pref on the FIREFOX_PREF_BLOCKLIST file,
+            or an `asan_options` entry is not allowed or malformed.
     """
     # Imported here to keep the module importable without grizzly installed.
-    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
+    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel  # pylint: disable=import-outside-toplevel
         _categorize_logs,
         _crashed_process_fields,
         _extract_crash_pids,
@@ -411,6 +447,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
     _require_enterprise_build(firefox_binary)
+    _reject_blocked_prefs(prefs)
 
     felt_port = _free_port()
     work = Path(tempfile.mkdtemp(prefix="fxe-felt-eval-"))
@@ -440,7 +477,11 @@ async def felt_browser_evaluator(  # pragma: no cover
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
 
-    console = FeltConsole(firefox_root, log_path=log_dir / "log_console.txt")
+    console = FeltConsole(
+        firefox_root,
+        log_path=log_dir / "log_console.txt",
+        extra_prefs=prefs or {},
+    )
     server = _TestcaseServer(testcase_dir, log_dir / "log_stdout_requests.txt")
     proc: subprocess.Popen[bytes] | None = None
     remote_type: object = None
@@ -623,6 +664,7 @@ async def felt_browser_evaluator(  # pragma: no cover
         f"testcase_url: {server.url_for(entry_point)}\n"
         f"loaded_uri: {loaded_uri}\n"
         f"remote_type: {remote_type}\n"
+        f"extra_prefs: {sorted((prefs or {}).items())}\n"
         f"enable_sandbox: {enable_sandbox}\n"
         "note: remote_type is the spawned browser's selectedBrowser.remoteType\n"
         "      just after the testcase was opened. A web content process reads\n"
