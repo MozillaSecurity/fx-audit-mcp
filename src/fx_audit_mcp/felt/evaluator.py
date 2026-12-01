@@ -223,6 +223,26 @@ def _browser_output(stdout_path: Path, dest: Path) -> Path | None:
     return dest
 
 
+def _default_dlp_wasm(firefox_root: Path) -> Path | None:
+    """The fork's own DLP WebAssembly test double, if the checkout has it.
+
+    Returns None when absent rather than raising: a run whose target has
+    nothing to do with content analysis should not fail over a missing test
+    artifact, and the handler answers 404 in that case, which is exactly what
+    the stock console does.
+    """
+    candidate = (
+        firefox_root
+        / "toolkit"
+        / "components"
+        / "contentanalysis"
+        / "tests"
+        / "xpcshell"
+        / "content_analysis_wasm.wasm"
+    )
+    return candidate if candidate.is_file() else None
+
+
 def _require_enterprise_build(firefox_binary: Path) -> None:
     """Refuse a build that has no Felt to sign in to.
 
@@ -355,6 +375,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     timeout: int = 120,
     email: str = "nobody@mozilla.org",
     prefs: dict[str, str | int | bool] | None = None,
+    dlp_wasm: Path | None = None,
     enable_sandbox: bool = False,
     asan_options: dict[str, str | int | bool] | None = None,
 ) -> BrowserCrashInfo:
@@ -404,6 +425,18 @@ async def felt_browser_evaluator(  # pragma: no cover
             `FIREFOX_PREF_BLOCKLIST` file exactly as `browser_evaluator`
             checks its prefs.js; a match raises ValueError before anything
             launches, and the caller cannot disable the guard.
+        dlp_wasm: WebAssembly module to answer the DLP module fetch with.
+            Defaults to the fork's own test double under
+            `toolkit/components/contentanalysis/tests/`, which the stock mock
+            console does not serve at all -- it answers 404, leaving
+            `WasmModuleBackend` nothing to fetch and the whole DLP path
+            unreachable. **That double implements the real module's ABI but
+            does no matching**: it reads the verdict out of the submitted
+            content instead. So it supports findings about fetching,
+            compiling, instantiating and marshalling across the sandbox
+            boundary -- the fork's own code -- and supports nothing about
+            matching behaviour. Which module was served is recorded in
+            `log_stdout_session.txt`; say so in any finding that depends on it.
         enable_sandbox: Leave the sandbox enabled in the spawned browser. Same
             name, type and default as `browser_evaluator`'s, and the same
             seven `MOZ_DISABLE_*_SANDBOX` variables, so a testcase moves
@@ -477,10 +510,12 @@ async def felt_browser_evaluator(  # pragma: no cover
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
 
+    wasm = dlp_wasm if dlp_wasm is not None else _default_dlp_wasm(firefox_root)
     console = FeltConsole(
         firefox_root,
         log_path=log_dir / "log_console.txt",
         extra_prefs=prefs or {},
+        dlp_wasm=wasm,
     )
     server = _TestcaseServer(testcase_dir, log_dir / "log_stdout_requests.txt")
     proc: subprocess.Popen[bytes] | None = None
@@ -665,6 +700,7 @@ async def felt_browser_evaluator(  # pragma: no cover
         f"loaded_uri: {loaded_uri}\n"
         f"remote_type: {remote_type}\n"
         f"extra_prefs: {sorted((prefs or {}).items())}\n"
+        f"dlp_wasm_served: {wasm}\n"
         f"enable_sandbox: {enable_sandbox}\n"
         "note: remote_type is the spawned browser's selectedBrowser.remoteType\n"
         "      just after the testcase was opened. A web content process reads\n"

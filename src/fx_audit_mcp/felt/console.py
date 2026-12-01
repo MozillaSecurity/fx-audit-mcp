@@ -36,7 +36,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from .console_patch import PREFS_ENV
+from .console_patch import DLP_WASM_ENV, PREFS_ENV
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -75,10 +75,12 @@ class FeltConsole:
         firefox_root: Path,
         log_path: Path | None = None,
         extra_prefs: Mapping[str, object] | None = None,
+        dlp_wasm: Path | None = None,
     ):
         self._root = Path(firefox_root)
         self._log_path = log_path
         self._extra_prefs = dict(extra_prefs or {})
+        self._dlp_wasm = dlp_wasm
         self._proc: subprocess.Popen[bytes] | None = None
         self._tmp: TemporaryDirectory[str] | None = None
         self.endpoints: ConsoleEndpoints | None = None
@@ -129,6 +131,7 @@ class FeltConsole:
                 # class. A pref that silently fails to apply is the exact
                 # failure this delivery path exists to fix.
                 PREFS_ENV: json.dumps(self._extra_prefs),
+                **({DLP_WASM_ENV: str(self._dlp_wasm)} if self._dlp_wasm else {}),
             },
             stdout=subprocess.DEVNULL,
             # BaseHTTPRequestHandler logs every request here and the harness does
