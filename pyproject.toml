@@ -66,12 +66,22 @@ omit = [
     "*/test_*",
     "*/build/*",
     "*/dist/*",
+    # Only loadable under the checkout's `mach python`: both import
+    # `felt_tests` from testing/enterprise, and audit_handler additionally
+    # imports console_patch off sys.path as the launcher arranges it. Neither
+    # can be imported, let alone exercised, in CI. The decisions they make
+    # were extracted into felt/console_patch.py for exactly this reason, and
+    # that module is covered.
+    "*/felt/audit_handler.py",
+    "*/felt/console_launcher.py",
 ]
 
 [tool.coverage.report]
 exclude_lines = [
     "if TYPE_CHECKING:",
     "pragma: no cover",
+    # A module's CLI entry point: never imported, so never measurable.
+    'if __name__ == "__main__":',
 ]
 
 [tool.mypy]
