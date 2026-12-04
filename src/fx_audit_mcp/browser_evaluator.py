@@ -39,8 +39,27 @@ PREF_BLOCKLIST_ENV = "FIREFOX_PREF_BLOCKLIST"
 _IDLE_THRESHOLD = 15
 
 _ASAN_PID_RE = re.compile(r"==(\d+)==ERROR:")
+# One whole ChildProcessLifecycle record, anchored at the start of its line.
+#
+# Anchoring and the wrapper allowlist are hardening, NOT a boundary. MOZ_LOG
+# applies no escaping to a console message, so a newline inside page-authored
+# text puts the remainder of that text at column 0 -- real examples sit in the
+# reference corpus, where a JavaScript warning's stack frames each start a
+# line. A page can therefore emit a line that looks exactly like a lifecycle
+# record. See _extract_parent_pids and _extract_child_ptypes for the two
+# corroborations that close the reachable attacks, and the module docstring
+# for the residual risk.
+#
+# The three permitted prefixes are the harness's own wrappers, measured across
+# 7472 real records: bare, the `[pid=N] ` form this repo's own Felt
+# demultiplexer emits, and the Felt console re-emitting the spawned browser.
+#
+# `[^\]]*` for the type rather than `.*`, which ran to the last `]` on the
+# line.
 _CHILD_LAUNCH_RE = re.compile(
-    r"\+\+PROCESS \[pid = (\d+)\] \[childID = \d+\] \[type = (.*)\]"
+    r'(?:\[pid=\d+\] )?(?:console\.error: FeltBrowser: "\[\d+\]: )?'
+    r"\[Parent (\d+): [^\]]*\]: I/ChildProcessLifecycle "
+    r"(\+\+|--)PROCESS \[pid = (\d+)\] \[childID = \d+\] \[type = ([^\]]*)\]"
 )
 _PTYPE_TO_FIELD_MAP: dict[str, str] = {
     "tab": "crashed_content",
@@ -139,22 +158,84 @@ def _extract_crash_pids(log_paths: list[str]) -> list[int]:
 def _extract_child_ptypes(log_paths: list[str]) -> dict[int, str]:
     """Map each launched child PID to its GeckoProcessType.
 
-    Reads the ChildProcessLifecycle log the parent writes to stderr (enabled
-    via the MOZ_LOG modules set by browser_evaluator). A PID that carries no
-    launch record is absent from the mapping - the parent is never launched as
-    a child, and a record is missing when the parent died before flushing it.
+    Reads the ChildProcessLifecycle records the parent emits (enabled via the
+    MOZ_LOG modules the evaluators set). A PID that carries no launch record
+    is absent from the mapping - the parent is never launched as a child, and
+    a record is missing when the parent died before flushing it.
 
     Args:
-        log_paths: Paths of the stderr logs captured during the run.
+        log_paths: Paths of the logs captured during the run. Pass every
+            stream: Gecko routes these through MOZ_LOG; whichever stream the
+            harness captured them on, both are scanned.
 
     Returns:
         Mapping of child PID to process type (e.g. "tab", "gpu"). A PID can be
         reused, so the last launch wins.
     """
+    types: dict[int, str] = {}
+    live: set[int] = set()
+    for line in _scan_lines(log_paths):
+        match = _CHILD_LAUNCH_RE.match(line)
+        if not match:
+            continue
+        pid = int(match.group(3))
+        if match.group(2) == "--":
+            live.discard(pid)
+            continue
+        # A pid is only (re)typed while it is not already live. Genuine reuse
+        # is preceded by the --PROCESS record for the previous occupant, so
+        # it still wins; a second ++PROCESS for a pid with no exit in between
+        # does not. Plain last-wins let page-authored text, which can only be
+        # appended after the genuine record, retype the page's own pid to a
+        # flagless type ("vr") and turn a real content crash into "crashed in
+        # none of these processes".
+        if pid not in live:
+            types[pid] = match.group(4)
+            live.add(pid)
+    return types
+
+
+_LOG_CHILD_PREFIX_RE = re.compile(r"^(?:\[pid=\d+\] )?\[Child (\d+):")
+
+
+def _extract_child_prefix_pids(log_paths: list[str]) -> set[int]:
+    """Collect process IDs from the child prefixes on Firefox log lines.
+
+    When the crash reporter infers parent process IDs from logs, it uses
+    this set to rule out processes also marked as children. This helps
+    avoid reporting a child process crash as a parent process crash.
+
+    Args:
+        log_paths: Paths to the captured Firefox logs.
+
+    Returns:
+        The set of process IDs found in child log prefixes.
+    """
     return {
-        int(match.group(1)): match.group(2)
+        int(match.group(1))
         for line in _scan_lines(log_paths)
-        for match in _CHILD_LAUNCH_RE.finditer(line)
+        if (match := _LOG_CHILD_PREFIX_RE.match(line))
+    }
+
+
+def _extract_parent_pids(log_paths: list[str]) -> set[int]:
+    """Collect candidate parent process IDs from Firefox lifecycle logs.
+
+    Firefox names the parent in each child launch or exit record.
+    Reading those prefixes lets `_crashed_process_fields` identify
+    candidate parent IDs for both the Felt sign-in process and the browser
+    it starts, even without a launch handle for either Firefox process.
+
+    Args:
+        log_paths: Captured browser logs to scan.
+
+    Returns:
+        The set of parent process IDs named in matching lifecycle records.
+    """
+    return {
+        int(match.group(1))
+        for line in _scan_lines(log_paths)
+        if (match := _CHILD_LAUNCH_RE.match(line))
     }
 
 
@@ -166,8 +247,12 @@ def _crashed_process_fields(
     Args:
         log_paths: Log files captured for the crash. The ASAN PIDs are read
             from the crashdata logs and resolved against the
-            ChildProcessLifecycle records in the stderr logs.
-        parent_pid: PID of the Firefox parent process, or None if unknown.
+            ChildProcessLifecycle records, which Gecko routes through MOZ_LOG
+            onto stdout -- both streams are scanned, because the stderr logs
+            are empty in every Felt session and attribution read only those.
+        parent_pid: PID of the Firefox parent process, or None when the caller
+            does not know it. Parents are also recovered from the logs, so
+            None no longer means parent crashes go unattributed.
 
     Returns:
         The BrowserCrashInfo process flags. Multiple processes can crash in a
@@ -176,7 +261,10 @@ def _crashed_process_fields(
         once every crashing PID has been attributed: any PID that is neither
         the parent nor carries a launch record in stderr leaves the
         unidentified child flags None, so an unresolved crash is not reported
-        as having happened in none of these processes. When crashdata carries
+        as having happened in none of these processes -- and leaves
+        crashed_parent None too when the parent set was inferred from the
+        logs rather than supplied, since the unplaced pid may be a parent
+        whose own launch record was never written. When crashdata carries
         no ASAN PID marker at all, every flag is None.
     """
     crash_pids = _extract_crash_pids(log_paths.crashdata)
@@ -189,9 +277,31 @@ def _crashed_process_fields(
     if parent_pid is None:
         pfields["crashed_parent"] = None
 
-    child_ptypes = _extract_child_ptypes(log_paths.stderr)
+    # Both streams: ChildProcessLifecycle goes through MOZ_LOG, which this
+    # harness captures on stdout. Reading stderr alone left crashed_parent
+    # null for every Felt session -- the crash was detected, the process
+    # never identified.
+    # The harness's own derived logs are excluded: log_stdout_requests.txt is
+    # a verbatim transcript of attacker-chosen request lines, and
+    # log_stdout_session.txt echoes caller-supplied strings.
+    lifecycle_logs = [
+        path
+        for path in (*log_paths.stdout, *log_paths.stderr)
+        if not path.endswith(("_requests.txt", "_session.txt"))
+    ]
+    child_ptypes = _extract_child_ptypes(lifecycle_logs)
+    # A pid that logged as Child is not a parent, whatever a launch record
+    # claims. This is what stops a page promoting its own content crash to a
+    # parent crash, since anchoring alone cannot (see _CHILD_LAUNCH_RE).
+    parent_pids = _extract_parent_pids(lifecycle_logs) - _extract_child_prefix_pids(
+        lifecycle_logs
+    )
+    if parent_pid is not None:
+        parent_pids.add(parent_pid)
+    if parent_pids:
+        pfields["crashed_parent"] = False
     for crash_pid in crash_pids:
-        if crash_pid == parent_pid:
+        if crash_pid in parent_pids:
             pfields["crashed_parent"] = True
             continue
 
@@ -209,6 +319,15 @@ def _crashed_process_fields(
         # the other child flags to None rather than ruling them out.
         for pfield_name in _PTYPE_TO_FIELD_MAP.values():
             pfields[pfield_name] = pfields[pfield_name] or None
+        # And the parent flag too, when the parent set was *inferred* from the
+        # logs rather than supplied by the caller. An unidentified pid may be
+        # a parent whose own launch record never got written -- a browser that
+        # died during startup emits none. Saying False there would be a
+        # confident negative about the one pid this function just admitted it
+        # cannot place. A caller-supplied parent_pid is authoritative, so the
+        # negative stands in that case.
+        if parent_pid is None:
+            pfields["crashed_parent"] = pfields["crashed_parent"] or None
 
     return pfields
 
@@ -280,6 +399,53 @@ def _load_pref_blocklist() -> list[str]:
     ]
 
 
+def _check_felt_launch(firefox_binary: Path) -> None:
+    """Reject Firefox Enterprise builds before a standard browser test.
+
+    Firefox Enterprise normally opens Felt, its sign-in window. The
+    browser_evaluator tool cannot complete that sign-in, so it could report
+    no crash even though Firefox never loaded the testcase. The
+    felt_browser_evaluator tool completes sign-in before running the testcase.
+
+    This check reads application.ini next to the Firefox executable. If the
+    file is missing or unreadable, the check allows the launch to proceed.
+    Setting MOZ_BYPASS_FELT to a nonempty value disables the check.
+
+    Args:
+        firefox_binary: Path to the Firefox executable about to be launched.
+
+    Raises:
+        RuntimeError: The file identifies a Firefox Enterprise build and
+            MOZ_BYPASS_FELT is unset or empty.
+    """
+    if os.environ.get("MOZ_BYPASS_FELT"):
+        return
+    app_ini = firefox_binary.parent / "application.ini"
+    try:
+        ini = app_ini.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        # No application.ini next to the binary: not a packaged build we can
+        # identify, so say nothing rather than guess.
+        return
+    if not re.search(r"^Name=FirefoxEnterprise\s*$", ini, re.MULTILINE):
+        return
+    raise RuntimeError(
+        f"{firefox_binary} is a Firefox Enterprise build, which launches the "
+        "Felt sign-in UI instead of a browser. The testcase would never be "
+        "fetched and the run would report no crash regardless of what the "
+        "testcase does.\n"
+        "Run the testcase in the browser a real Felt sign-in spawns: stand up a "
+        "mock console, point MOZ_ENTERPRISE_CONSOLE_URL at it, complete the "
+        "sign-in, and drive the child browser.\n"
+        "MOZ_BYPASS_FELT=1 overrides this check, but it is only valid for "
+        "fork-modified shared code. It makes Services.felt.isFeltUI() false, so "
+        "ActorManagerParent never registers the Felt actors, and there is no "
+        "console policy, no SSO token, no SQLite DEK and no Felt IPC channel. "
+        "On a target that depends on any of those, a bypassed browser does not "
+        "run the code under test and a clean result means nothing."
+    )
+
+
 def _build_testcase(file_paths: dict[str, Path], entry_point: str) -> TestCase:
     """Build a grizzly TestCase from files on disk.
 
@@ -319,10 +485,11 @@ def _build_testcase(file_paths: dict[str, Path], entry_point: str) -> TestCase:
 
 
 def _categorize_logs(log_dir: Path) -> CrashLogPaths:
-    """Categorize the log_*.txt files in *log_dir* into stderr/stdout/crashdata.
+    """Categorize the log_* files in *log_dir* into stderr/stdout/crashdata.
 
     Args:
-        log_dir: Directory containing log_*.txt files emitted by grizzly.
+        log_dir: Directory containing the log_* files emitted by grizzly or,
+            for the Felt evaluator, written directly.
 
     Returns:
         CrashLogPaths holding the absolute path of every matched file, sorted
@@ -330,7 +497,16 @@ def _categorize_logs(log_dir: Path) -> CrashLogPaths:
     """
     paths: dict[str, list[str]] = {"stderr": [], "stdout": [], "crashdata": []}
 
-    for path in sorted(log_dir.glob("log_*.txt")):
+    # `log_*`, not `log_*.txt`. ASAN appends `.<pid>` to its `log_path`, so the
+    # Felt evaluator's reports land as `log_ffp_asan.15924` and a `.txt` glob
+    # never saw them: `crashdata` came back empty, `_extract_crash_pids` found
+    # no pids, and `crashed=bool(crash_pids)` was therefore False for every
+    # run ever made. `_wait_for_crash` in the Felt evaluator globs
+    # `log_ffp_asan*` and so always saw them, which is why hang detection
+    # worked while crash reporting did not.
+    for path in sorted(log_dir.glob("log_*")):
+        if not path.is_file():
+            continue
         log_name = path.name.lower()
         if "stderr" in log_name:
             paths["stderr"].append(str(path))
@@ -506,6 +682,7 @@ async def browser_evaluator(  # pragma: no cover
     """
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
+    _check_felt_launch(firefox_binary)
 
     testcase = _build_testcase(file_paths, entry_point)
 
