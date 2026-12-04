@@ -70,68 +70,73 @@ ACCOUNT_ENV = "FXE_AUDIT_ACCOUNT"
 
 
 def wants_config(path: str) -> bool:
-    """Whether a request path is the config endpoint."""
+    """Check whether a request targets the browser configuration endpoint.
+
+    Args:
+        path: HTTP request target, with an optional query string.
+
+    Returns:
+        True if the path matches the browser configuration endpoint.
+    """
     return path.split("?", 1)[0] == CONFIG_PATH
 
 
 def wants_dlp_wasm(path: str) -> bool:
-    """Whether a request path is the DLP WebAssembly module fetch."""
+    """Check whether a request targets a content-analysis WebAssembly download.
+
+    Matching the route prefix lets the download handler accept the version
+    and build identifiers Firefox appends to the request.
+
+    Args:
+        path: HTTP request target, with an optional query string.
+
+    Returns:
+        True if the path begins with the module download route.
+    """
     return path.split("?", 1)[0].startswith(DLP_WASM_PREFIX)
 
 
 def wants_policies(path: str) -> bool:
-    """Whether a request path is the enterprise policy endpoint."""
+    """Check whether a request targets the enterprise policy endpoint.
+
+    Args:
+        path: HTTP request target, with an optional query string.
+
+    Returns:
+        True if the path matches the enterprise policy endpoint.
+    """
     return path.split("?", 1)[0] == POLICIES_PATH
 
 
 def wants_account(path: str) -> bool:
-    """Whether a request path is the FxA account endpoint."""
+    """Check whether a request targets the Firefox Account endpoint.
+
+    Args:
+        path: HTTP request target, with an optional query string.
+
+    Returns:
+        True if the path matches the Firefox Account endpoint.
+    """
     return path.split("?", 1)[0] == ACCOUNT_PATH
 
 
 def build_account_response(raw: str | None, device_id: str | None = None) -> str:
-    """The FxA account payload, as JSON.
+    """Build the JSON response for a mock Firefox Account.
 
-    Unlike the prefs and policies helpers this *constructs* a response rather
-    than rewriting one, because the fork's console has no response here to
-    rewrite. The shape is `FxAccountsStorageManager`'s account data, of which
-    `EnterpriseStorageManager` is a drop-in replacement: `uid` is the field
-    `updateAccountData` requires ("No user is logged in" without it), and
-    `email` and `verified` are plaintext fields `FXA_PWDMGR_PLAINTEXT_FIELDS`
-    names. `verified: true` matters: with it false, `startVerifiedCheck` polls
-    `checkEmailStatus` against a console that does not serve it.
-
-    **This unblocks account state; it is not a signed-in FxA session.**
-
-    No `sessionToken`, deliberately. It is one of the plaintext fields, but
-    nothing in `EnterpriseStorageManager` reads it and it is the single field
-    that arms the rest of FxA: `hasLocalSession()` is literally
-    `!!data.sessionToken`, and `getSignedInUser()` issues a profile fetch when
-    it is present. `EnterpriseEndpoints` re-homes the FxA endpoints onto the
-    console, which serves none of `/api/fxa/*`, so supplying one would trade a
-    clean 404 for a browser that claims a session it does not have and 404s
-    on profile, session-status and device registration instead. Omitting it
-    leaves `hasLocalSession()` false, which is the honest state.
-
-    No `scopedKeys` either, for the same reason in the other direction:
-    invented key material that cannot decrypt is worse than none.
-
-    A caller that genuinely needs either can supply it through `ACCOUNT_ENV`
-    -- and should say so in its finding, because fabricated credentials are
-    the console returning something a real console would not.
+    The function starts with a stable identity that matches the sign-in
+    fixture. Marking it verified avoids polling an endpoint the mock
+    console does not serve. The default omits session tokens and scoped
+    keys, so tests get account state without credentials for Sync. Caller
+    overrides replace defaults and take precedence over a device ID from
+    the request.
 
     Args:
-        raw: JSON object from `ACCOUNT_ENV` overriding or extending the
-            fixture, or None. Caller-supplied keys win, including `uid`, so a
-            run that needs a specific account can state one.
-        device_id: The `device_id` the browser posted, echoed back as
-            `device.id` when the caller did not supply a `device` of its own.
-            `updateAccountData` mirrors that field into
-            `ENTERPRISE_DEVICE_ID_PREF`, which is where the next request's
-            `device_id` comes from.
+        raw: Optional JSON object containing account field overrides.
+        device_id: Device ID from the browser request to echo when no device
+            override is supplied.
 
     Returns:
-        The response body.
+        The JSON response body.
     """
     account: dict[str, object] = {
         "uid": ACCOUNT_UID,
@@ -146,29 +151,19 @@ def build_account_response(raw: str | None, device_id: str | None = None) -> str
 
 
 def inject_extra_policies(payload: str, policies: Mapping[str, object]) -> str:
-    """Add `policies` to the `policies` object of a console policy response.
+    """Merge caller policies into the console's policy response.
 
-    The fork renders `{"policies": {...}}` from its own `policy_*` toggles and
-    offers no way to add one that has no toggle. Merging into the rendered
-    response keeps the fork authoritative for the policies it does model --
-    and for `relaunch`, which sits alongside them -- while making the ones it
-    does not reachable.
-
-    Unlike `inject_extra_prefs`, a caller *may* replace an entry the fork
-    already sent. The fork's values come from toggles this harness controls
-    and are defaults rather than load-bearing wiring: nothing in the session
-    handshake depends on them, where `marionette.port` is how the spawned
-    browser is reached at all. A target whose whole subject is
-    `Watermark` needs to state its own.
+    Updating only the policy object lets callers test policies beyond the
+    mock console's fixed set, or replace defaults, while preserving other
+    response fields such as relaunch instructions.
 
     Args:
-        payload: The rendered JSON body.
-        policies: Policies to add, as policy name -> value.
+        payload: JSON response from the mock console.
+        policies: Policy names and values to add or replace.
 
     Returns:
-        The rewritten body, or `payload` unchanged if it is not an object or
-        carries no `policies` object -- a shape this does not recognise is one
-        to leave alone rather than guess at.
+        The updated response, or the original response if the additions are
+        empty or the payload has no usable policy object.
     """
     if not policies:
         return payload
@@ -186,27 +181,20 @@ def inject_extra_policies(payload: str, policies: Mapping[str, object]) -> str:
 
 
 def inject_extra_prefs(payload: str, prefs: Mapping[str, object]) -> str:
-    """Add `prefs` to the `extra_prefs` of a console config response.
+    """Add browser preferences without replacing the console's defaults.
 
-    The fork builds the whole config and hardcodes `extra_prefs` to
-    `marionette.port` and `telemetry.fog.init_on_shutdown`
-    (`felt_tests.py`, `/api/browser/config`), with no parameter to extend it.
-    Rewriting the rendered response leaves the fork authoritative for
-    everything else, which matters because the rest of that object is what
-    makes a session work at all.
-
-    Entries are appended, never replaced: `marionette.port` in particular is
-    how the spawned browser gets an addressable port that does not collide
-    with the Felt UI's, and dropping it would cost the attach.
+    The function appends only names absent from the console's preference
+    list. Preserving existing entries keeps the port that
+    `felt_browser_evaluator` uses to connect Marionette, Firefox's automation
+    protocol, to the browser Felt launches.
 
     Args:
-        payload: The rendered JSON body.
-        prefs: Preferences to add, as name -> value.
+        payload: JSON configuration response from the mock console.
+        prefs: Preference names and values to add.
 
     Returns:
-        The rewritten body, or `payload` unchanged if it is not an object or
-        carries no `extra_prefs` list -- a response shape this does not
-        recognise is one to leave alone rather than guess at.
+        The updated response, or the original response if the additions are
+        empty or the payload has no usable preference list.
     """
     if not prefs:
         return payload
@@ -228,18 +216,18 @@ def inject_extra_prefs(payload: str, prefs: Mapping[str, object]) -> str:
 
 
 def parse_prefs_env(raw: str | None) -> dict[str, object]:
-    """Decode a JSON-object env var, tolerating absence.
+    """Decode mock console settings passed to a server process as JSON.
 
-    Used for both PREFS_ENV and POLICIES_ENV; the name predates the second.
+    Missing or invalid JSON, and valid JSON values other than objects,
+    become empty mappings so the handler can serve its default preferences,
+    policies, or account without applying overrides.
 
     Args:
-        raw: The raw env value, or None.
+        raw: An optional JSON object encoded as text.
 
     Returns:
-        The decoded mapping, or an empty one if unset or unusable. A malformed
-        value yields no prefs rather than an exception: the handler runs inside
-        a server process whose traceback would surface as an unexplained 500
-        mid-handshake.
+        The decoded mapping, or an empty mapping if the value is absent,
+        invalid JSON, or not an object.
     """
     if not raw:
         return {}

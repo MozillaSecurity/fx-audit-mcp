@@ -199,24 +199,17 @@ _LOG_CHILD_PREFIX_RE = re.compile(r"^(?:\[pid=\d+\] )?\[Child (\d+):")
 
 
 def _extract_child_prefix_pids(log_paths: list[str]) -> set[int]:
-    """PIDs that ever logged under a `[Child N:` MOZ_LOG prefix.
+    """Collect process IDs from the child prefixes on Firefox log lines.
 
-    A Firefox parent never logs as `Child`, so this set can only contain
-    child processes. It is used to reject a forged parent: page-authored text
-    can start a line (MOZ_LOG does not escape console messages), but the
-    message carrying the forgery is itself emitted by the page's own content
-    process, which has logged as `Child` -- so a page cannot nominate itself
-    as a parent without contradicting its own prefix.
-
-    Measured over 324 corpus directories: zero overlap between launch-record
-    parent pids and `[Child N:` prefix pids, so this costs no real
-    attribution.
+    When the crash reporter infers parent process IDs from logs, it uses
+    this set to rule out processes also marked as children. This helps
+    avoid reporting a child process crash as a parent process crash.
 
     Args:
-        log_paths: Paths of the logs captured during the run.
+        log_paths: Paths to the captured Firefox logs.
 
     Returns:
-        The set of PIDs seen under a child prefix.
+        The set of process IDs found in child log prefixes.
     """
     return {
         int(match.group(1))
@@ -226,20 +219,18 @@ def _extract_child_prefix_pids(log_paths: list[str]) -> set[int]:
 
 
 def _extract_parent_pids(log_paths: list[str]) -> set[int]:
-    """PIDs that emitted a ChildProcessLifecycle record, i.e. are parents.
+    """Collect candidate parent process IDs from Firefox lifecycle logs.
 
-    A single run's logs can contain more than one Firefox parent: the Felt
-    evaluator launches the sign-in UI, and the browser under test is a second
-    parent spawned by it. Taking the pid from the MOZ_LOG prefix of each
-    launch record identifies every one of them, including the parent the
-    harness never held a handle to.
+    Firefox names the parent in each child launch or exit record.
+    Reading those prefixes lets `_crashed_process_fields` identify
+    candidate parent IDs for both the Felt sign-in process and the browser
+    it starts, even without a launch handle for either Firefox process.
 
     Args:
-        log_paths: Paths of the logs captured during the run.
+        log_paths: Captured browser logs to scan.
 
     Returns:
-        The set of parent PIDs seen. Empty when the logs carry no launch
-        records, which leaves attribution exactly as unresolved as before.
+        The set of parent process IDs named in matching lifecycle records.
     """
     return {
         int(match.group(1))
@@ -409,37 +400,23 @@ def _load_pref_blocklist() -> list[str]:
 
 
 def _check_felt_launch(firefox_binary: Path) -> None:
-    """Refuse a Firefox Enterprise build that would come up as the Felt UI.
+    """Reject Firefox Enterprise builds before a standard browser test.
 
-    A bare launch of an ``--enable-enterprise`` build starts the Felt sign-in UI
-    rather than a browser. The process starts and opens a window, so the launch
-    itself looks healthy; what never happens is the testcase being fetched. The
-    result is a run that burns its launch timeout and reports no crash, which is
-    indistinguishable in the output from a testcase that genuinely did not
-    reproduce -- a false clean result, and the one failure mode an audit cannot
-    afford to absorb silently.
+    Firefox Enterprise normally opens Felt, its sign-in window. The
+    browser_evaluator tool cannot complete that sign-in, so it could report
+    no crash even though Firefox never loaded the testcase. The
+    felt_browser_evaluator tool completes sign-in before running the testcase.
 
-    ``MOZ_BYPASS_FELT`` makes the browser UI come up directly, and is accepted
-    here as an override. It is **not** the general remedy: the bypass does not
-    merely skip the sign-in screen, it produces a browser the fork's own surface
-    is missing from. `ActorManagerParent.sys.mjs` registers the Felt actors
-    under ``Services.felt?.isFeltUI()``, which the bypass makes false, so those
-    actors are never registered at all; console-delivered policy, SSO tokens,
-    the SQLite data-encryption keys and the Felt IPC channel are likewise
-    absent. A clean result from a bypassed browser is evidence only for code
-    with no session dependency -- fork-modified shared code. For anything that
-    needs a session, the browser has to be the one a real Felt sign-in spawns.
-
-    The bypass is honoured only on a ``default``-update-channel build, which is
-    what the enterprise mozconfigs produce, so it is inert on anything
-    shippable.
+    This check reads application.ini next to the Firefox executable. If the
+    file is missing or unreadable, the check allows the launch to proceed.
+    Setting MOZ_BYPASS_FELT to a nonempty value disables the check.
 
     Args:
-        firefox_binary: The binary about to be launched.
+        firefox_binary: Path to the Firefox executable about to be launched.
 
     Raises:
-        RuntimeError: The binary is an enterprise build and no Felt bypass is
-            in the environment.
+        RuntimeError: The file identifies a Firefox Enterprise build and
+            MOZ_BYPASS_FELT is unset or empty.
     """
     if os.environ.get("MOZ_BYPASS_FELT"):
         return

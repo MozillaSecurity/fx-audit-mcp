@@ -54,7 +54,14 @@ BIND_TIMEOUT_S = 180.0
 
 @dataclass(frozen=True)
 class ConsoleEndpoints:
-    """Where the running servers are, and the cookie the SSO server will set."""
+    """Hold the mock service addresses and sign-in cookie for one Felt run.
+
+    Args:
+        console_url: URL of the mock enterprise console.
+        sso_url: URL of the mock single sign-on server.
+        cookie_name: Name of the sign-in cookie the single sign-on server sets.
+        cookie_value: Value of that sign-in cookie.
+    """
 
     console_url: str
     sso_url: str
@@ -63,11 +70,13 @@ class ConsoleEndpoints:
 
 
 class FeltConsole:
-    """The fork's mock console and SSO servers, as a context manager.
+    """Manage the mock service launcher used during Firefox Enterprise sign-in.
 
-    Args:
-        firefox_root: The Firefox Enterprise checkout. Must contain `mach` and
-            `testing/enterprise/felt_tests.py`.
+    The launcher runs under the Firefox checkout's Mach command so it can
+    use the checkout's existing test servers. The mock console supplies
+    browser settings and the single sign-on server issues the login cookie.
+    Entering the context starts both services and returns their addresses
+    and cookie.
     """
 
     def __init__(
@@ -79,6 +88,17 @@ class FeltConsole:
         dlp_wasm: Path | None = None,
         account: Mapping[str, object] | None = None,
     ):
+        """Set up the mock service configuration without starting the launcher.
+
+        Args:
+            firefox_root: Firefox Enterprise checkout containing Mach and the
+                enterprise test harness.
+            log_path: Optional file for launcher and server diagnostics.
+            extra_prefs: Additional preferences for the browser Felt launches.
+            extra_policies: Enterprise policies to add or override.
+            dlp_wasm: Optional WebAssembly module for data loss prevention tests.
+            account: Overrides for the mock Firefox Account data.
+        """
         self._root = Path(firefox_root)
         self._log_path = log_path
         self._extra_prefs = dict(extra_prefs or {})
@@ -90,20 +110,34 @@ class FeltConsole:
         self.endpoints: ConsoleEndpoints | None = None
 
     def __enter__(self) -> ConsoleEndpoints:
+        """Start the mock services and return their connection details.
+
+        Returns:
+            The mock console and single sign-on URLs and the sign-in cookie.
+        """
         return self.start()
 
     def __exit__(self, *exc: object) -> None:
+        """Stop the launcher when the console context ends.
+
+        Args:
+            *exc: Exception details supplied by the context manager protocol.
+        """
         self.stop()
 
     def start(self) -> ConsoleEndpoints:
-        """Launch both servers and block until each has bound a port.
+        """Start the mock services and wait for both to accept connections.
+
+        This waits for the launcher to write the assigned ports and cookie so
+        the browser has endpoints it can reach. The returned URLs use localhost
+        so the sign-in redirects and cookie share a hostname.
 
         Returns:
-            Where the servers are listening, and the SSO cookie identity.
+            URLs for both services and the cookie used for sign-in.
 
         Raises:
-            FileNotFoundError: The checkout has no `mach` or no harness.
-            RuntimeError: The servers exited or failed to bind in time.
+            FileNotFoundError: Mach or the enterprise test harness is missing.
+            RuntimeError: The launcher exits or does not publish its ports in time.
         """
         mach = self._root / "mach"
         harness = self._root / "testing" / "enterprise" / "felt_tests.py"
@@ -187,7 +221,12 @@ class FeltConsole:
         )
 
     def stop(self) -> None:
-        """Terminate the servers; safe to call more than once."""
+        """Terminate the launcher and remove its temporary port file.
+
+        The launcher is killed if it does not respond to termination within
+        15 seconds. Clearing the launcher handle and temporary directory
+        makes later calls harmless.
+        """
         if self._proc is not None and self._proc.poll() is None:
             self._proc.terminate()
             try:
@@ -201,7 +240,14 @@ class FeltConsole:
 
 
 def _inherited_env() -> dict[str, str]:
-    """The environment to hand mach, minus anything that would mislead it."""
+    """Copy the current environment for the mock console launcher.
+
+    The copy drops MOZ_BYPASS_FELT because the mock services support a test
+    that goes through the enterprise sign-in flow.
+
+    Returns:
+        A copy of the current environment with the Felt sign-in bypass removed.
+    """
     env = dict(os.environ)
     # The console is being started so a *real* Felt session can run; a bypass
     # inherited from the caller would defeat that, and the fork's own harness
@@ -211,7 +257,15 @@ def _inherited_env() -> dict[str, str]:
 
 
 def main() -> int:
-    """Run the servers in the foreground, for manual use."""
+    """Run the mock console and single sign-on server for a manual Felt session.
+
+    The command prints both service addresses and the sign-in cookie so a
+    caller can connect a browser to the services. An interrupt calls
+    `FeltConsole.stop`.
+
+    Returns:
+        Exit status 0 when the command is interrupted while waiting.
+    """
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("firefox_root", type=Path)
     args = ap.parse_args()

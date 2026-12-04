@@ -25,6 +25,17 @@ from pathlib import Path
 
 
 def main() -> int:
+    """Start both mock Felt services and publish their connection details.
+
+    The Firefox test harness runs separate processes for the mock console
+    and the single sign-on service that issues Felt's login cookie. The
+    launcher writes their assigned ports and the cookie to a file for
+    `FeltConsole.start`.
+
+    Returns:
+        Zero after the service wait ends or is interrupted, or one if a
+        server exits or does not bind during startup.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--port-file", required=True, type=Path)
     args = ap.parse_args()

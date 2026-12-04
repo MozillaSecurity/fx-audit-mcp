@@ -62,23 +62,16 @@ _FELT_UI_PORT_BASE = 2900
 
 
 def apply_sandbox_env(env: dict[str, str], *, enable_sandbox: bool) -> None:
-    """Set `env` so the spawned browser's sandbox is in the asked-for state.
+    """Set the requested Firefox sandbox state in the launch environment.
 
-    Reaches that browser by the same inheritance as `ASAN_OPTIONS` and
-    `MOZ_LOG`: `FeltProcessParent.startFirefox` spawns it with
-    `environmentAppend: true`, so `Subprocess` starts from the Felt UI's
-    environment and merges the console's startup policies onto it.
+    Firefox checks for sandbox-disable settings by presence, so the function
+    removes them to enable sandboxes and sets them to disable sandboxes.
+    The browser started by Felt inherits these settings. Using ffpuppet's
+    list keeps the affected sandboxes consistent with `browser_evaluator`.
 
-    Both states are written explicitly, never left to chance. Firefox checks
-    these variables by presence and not by value, and the caller's `env`
-    starts from `os.environ` -- so an inherited `MOZ_DISABLE_*_SANDBOX` would
-    silently unsandbox every run, with nothing recording that it had. For the
-    same reason the enabled branch deletes the keys rather than writing `"0"`,
-    which would *disable* the sandbox.
-
-    The variables come from ffpuppet so that `enable_sandbox` means the same
-    thing here as under `browser_evaluator`, including if ffpuppet adds an
-    eighth process type.
+    Args:
+        env: Launch environment to update in place.
+        enable_sandbox: Whether to leave the Firefox process sandboxes enabled.
     """
     for sandbox_var in SANDBOX_ENV_VARS:
         if enable_sandbox:
@@ -187,32 +180,37 @@ FELT_UI_REMOTE_TYPE_JS = """
 
 
 class _TestcaseServer:
-    """Serve the testcase over HTTP, and record what was fetched.
+    """Serve testcase files over loopback HTTP and record browser requests.
 
-    The testcase used to be opened as a `file://` URI, which is the wrong
-    security context for every question this tool exists to answer: a
-    `file://` document is same-origin with other local files, is exempt from
-    parts of the web security model, and lands in the `file` remote type
-    instead of a web content process. `browser_evaluator` serves over HTTP for
-    that reason and so does this.
-
-    The request log is the second reason. A Felt session has no
-    `FuzzingFunctions` unless a pref enables it, and that pref cannot currently
-    reach the spawned browser, so a testcase has no way to announce itself.
-    An entry here is independent proof the document was fetched, which is
-    otherwise unobtainable -- two audits reported being unable to show their
-    page had loaded at all.
+    Serving from a local HTTP address gives the testcase a web origin
+    subject to Firefox's HTTP security rules. The HTTP handler writes a
+    separate log to show which files Firefox requested even when the page
+    emits no browser messages.
     """
 
     def __init__(self, directory: Path, log_path: Path):
+        """Start a local HTTP file server on a port assigned by the operating system.
+
+        Args:
+            directory: Directory to serve as the HTTP document root.
+            log_path: File to create or replace with HTTP request messages.
+        """
         self._log = log_path.open("w", encoding="utf-8", buffering=1)
         log = self._log
 
         class Handler(SimpleHTTPRequestHandler):
+            """Serve testcase files and log each request."""
+
             # Renamed from the base's `format`, which shadows a builtin.
             def log_message(  # pylint: disable=arguments-differ
                 self, fmt: str, *args: object
             ) -> None:
+                """Write an HTTP request message with its timestamp and client address.
+
+                Args:
+                    fmt: Format string supplied by the HTTP request handler.
+                    *args: Values to interpolate into the format string.
+                """
                 log.write(
                     f"{time.strftime('%H:%M:%S')} {self.address_string()} "
                     f"{fmt % args}\n"
@@ -226,11 +224,22 @@ class _TestcaseServer:
         self._thread.start()
 
     def url_for(self, name: str) -> str:
-        """The URL an entry-point file is served at."""
+        """Build the address that Firefox uses to request a testcase file.
+
+        Args:
+            name: File name relative to the document root.
+
+        Returns:
+            The local HTTP URL for the named file.
+        """
         return f"http://127.0.0.1:{self.port}/{name}"
 
     def stop(self) -> None:
-        """Shut the server down; safe to call more than once."""
+        """Shut down the HTTP server and close its request log.
+
+        Each cleanup step handles its own errors so a server shutdown failure
+        does not prevent closing the request log. Repeated calls are safe.
+        """
         with suppress(Exception):
             self._httpd.shutdown()
         with suppress(Exception):
@@ -240,22 +249,18 @@ class _TestcaseServer:
 
 
 def _browser_output(stdout_path: Path, dest: Path) -> Path | None:
-    """Extract the spawned browser's own output from the Felt UI's stdout.
+    """Separate the managed browser's messages from the Felt sign-in window's log.
 
-    The spawned browser is not this process's child -- Felt launches it and
-    reads its pipes, then re-emits each line through its own logger as
-    `FeltBrowser: "[<pid>]: ..."`, which lands on the *Felt UI's* stdout. So
-    the browser's stderr is not in `log_stderr.txt`; that file is legitimately
-    empty, and a caller looking there for a testcase's output finds nothing and
-    concludes the page never ran. Two audits reached exactly that wrong
-    conclusion.
+    The function selects the lines wrapped by Felt's browser logger and
+    writes their text with the reported process IDs. This gives callers a
+    separate log for messages relayed from the browser Felt starts.
 
     Args:
-        stdout_path: The Felt UI's captured stdout.
-        dest: Where to write the extracted lines.
+        stdout_path: File containing the Felt UI's captured standard output.
+        dest: File to write if relayed browser messages are found.
 
     Returns:
-        The written file, or None if there was nothing to extract.
+        The output path, or None if the input file or matching records are absent.
     """
     if not stdout_path.is_file():
         return None
@@ -272,12 +277,18 @@ def _browser_output(stdout_path: Path, dest: Path) -> Path | None:
 
 
 def _default_dlp_wasm(firefox_root: Path) -> Path | None:
-    """The fork's own DLP WebAssembly test double, if the checkout has it.
+    """Locate the Firefox checkout's WebAssembly fixture for data loss prevention.
 
-    Returns None when absent rather than raising: a run whose target has
-    nothing to do with content analysis should not fail over a missing test
-    artifact, and the handler answers 404 in that case, which is exactly what
-    the stock console does.
+    The function checks for the module under Firefox's content-analysis
+    tests. Returning None when it is absent lets unrelated evaluations
+    run. The mock console returns HTTP 404 if Firefox requests a module
+    and none is available.
+
+    Args:
+        firefox_root: Firefox Enterprise source checkout.
+
+    Returns:
+        The module path if the fixture exists, otherwise None.
     """
     candidate = (
         firefox_root
@@ -292,18 +303,18 @@ def _default_dlp_wasm(firefox_root: Path) -> Path | None:
 
 
 def _require_enterprise_build(firefox_binary: Path) -> None:
-    """Refuse a build that has no Felt to sign in to.
+    """Reject builds whose application metadata does not identify Firefox Enterprise.
 
-    The mirror of `browser_evaluator`'s guard, which refuses an enterprise build
-    for the opposite reason. Registering this tool unconditionally means an
-    agent on a mozilla-central checkout can reach it, and the failure it would
-    otherwise get -- a sign-in form that never appears -- says nothing useful.
+    The Felt evaluator needs Firefox's enterprise sign-in window. It
+    checks the product name in application.ini beside the executable so an
+    ordinary Firefox build fails before startup. Missing or unreadable
+    metadata leaves the build unclassified and the launch can continue.
 
     Args:
-        firefox_binary: The binary about to be launched.
+        firefox_binary: Firefox executable to identify.
 
     Raises:
-        RuntimeError: The build is not `--enable-enterprise`.
+        RuntimeError: Readable metadata does not identify Firefox Enterprise.
     """
     app_ini = firefox_binary.parent / "application.ini"
     try:
@@ -321,19 +332,18 @@ def _require_enterprise_build(firefox_binary: Path) -> None:
 
 
 def _reject_blocked_prefs(prefs: dict[str, str | int | bool] | None) -> None:
-    """Refuse caller prefs named by the FIREFOX_PREF_BLOCKLIST file.
+    """Reject blocked Firefox preferences before the Felt session starts.
 
-    `browser_evaluator` checks the generated prefs.js; this tool never writes
-    one -- prefs ride to the spawned browser in the console's config response --
-    so the names are checked directly. Without this, a pref rejected by
-    `browser_evaluator` could be set through this tool instead, and the finding
-    built on it would only die later at verification.
+    The check compares requested preference names with the blocklist used by
+    `browser_evaluator`. This applies the same restrictions before preferences
+    reach the sign-in profile or the browser that receives them from the
+    mock console.
 
     Args:
-        prefs: Caller-supplied prefs for the spawned browser.
+        prefs: Optional preference overrides for either browser.
 
     Raises:
-        ValueError: One or more blocked pref names are present.
+        ValueError: At least one requested preference is blocked.
     """
     # Imported here for the same reason as the callers' imports: module scope
     # would pull in grizzly.
@@ -347,7 +357,21 @@ def _reject_blocked_prefs(prefs: dict[str, str | int | bool] | None) -> None:
 
 
 def _free_port(start: int = _FELT_UI_PORT_BASE) -> int:
-    """A port nothing is listening on, so two runs cannot collide."""
+    """Find a local port for automating the Felt sign-in window.
+
+    The function tries binding successive ports on localhost so Firefox's
+    Marionette listener can avoid ports already in use. It releases the
+    first available port before Firefox binds it.
+
+    Args:
+        start: First port to try in the 200-port search range.
+
+    Returns:
+        The first port in the search range that could be bound.
+
+    Raises:
+        RuntimeError: No port in the search range could be bound.
+    """
     import socket  # pylint: disable=import-outside-toplevel
 
     for offset in range(200):
@@ -363,22 +387,23 @@ def _free_port(start: int = _FELT_UI_PORT_BASE) -> int:
 def _managed_profile_port_file(
     home: Path, timeout_s: float, log_dir: Path | None = None
 ) -> Path:
-    """Wait for the spawned browser to publish its Marionette port.
+    """Wait for the browser launched by Felt to publish its automation port.
 
-    Felt derives a managed profile per signed-in user under the enterprise
-    profile root and the child writes `MarionetteActivePort` into it, so the
-    file appearing is also the signal that the browser actually started.
+    Felt chooses the browser profile during sign-in. This function looks
+    for the Marionette port file in the run's private profile locations so
+    the evaluator can connect after the browser starts. A timeout names the
+    locations checked and the available logs to help diagnose startup.
 
     Args:
-        home: The run's private HOME, under which Felt puts that profile.
-        timeout_s: How long to wait for the file.
-        log_dir: Where this run's logs are being written. Named in the failure
-            so a caller has somewhere to look; without it the timeout says
-            only that nothing happened, which is the least useful thing a
-            harness can say.
+        home: The run's private home directory.
+        timeout_s: Time in seconds to wait for the port file.
+        log_dir: Optional directory containing logs to cite on failure.
+
+    Returns:
+        Path to the port file in the managed profile.
 
     Raises:
-        TimeoutError: The browser did not publish a port in time.
+        TimeoutError: No port file appeared before the deadline.
     """
     roots = [
         home / ".config" / "mozilla" / "firefoxenterprise",
@@ -899,14 +924,18 @@ async def felt_browser_evaluator(  # pragma: no cover
 
 
 def _submit_idp_form(felt_ui: Marionette, timeout_s: float) -> None:
-    """Click Authenticate on the identity-provider form, once it appears.
+    """Submit the identity provider's form inside the Felt sign-in window.
+
+    The function switches Marionette to the web page and polls for the form
+    that sets the login cookie Felt needs to launch the browser. It restores
+    the browser UI context afterward so later commands can drive Felt.
 
     Args:
-        felt_ui: A Marionette session on the Felt UI.
-        timeout_s: How long to wait for the form to render.
+        felt_ui: Marionette session connected to the sign-in window.
+        timeout_s: Number of seconds to poll for the form.
 
     Raises:
-        RuntimeError: The form never appeared.
+        RuntimeError: The form did not become available for submission.
     """
     # Restored in `finally` on both paths. The form is in the Felt UI's content
     # frame, so reaching it needs content context -- but the caller's session is
@@ -938,18 +967,17 @@ def _submit_idp_form(felt_ui: Marionette, timeout_s: float) -> None:
 
 
 def _child_responsive(child: Marionette) -> bool:
-    """Whether the spawned browser still answers Marionette.
+    """Check whether the browser launched after sign-in can execute a command.
 
-    The distinction between "the testcase ran its window" and "the browser
-    hung" cannot be made from a timer alone, and this tool has a live chrome
-    connection to the child, so it can simply ask. A browser that evaluates a
-    trivial script is not hung whatever the clock says.
+    The probe runs a small script through Firefox's Marionette automation
+    protocol. The expected result shows that the browser can still respond after the
+    wait ends, so an expired wait alone does not count as a hang.
 
     Args:
-        child: The connected Marionette client for the spawned browser.
+        child: Marionette session connected to the managed browser.
 
     Returns:
-        True if it answered, False on any error or timeout.
+        True if the probe gives the expected answer, or False if it fails.
     """
     try:
         answer = child.execute_script("return 1 + 1;", [])
@@ -970,20 +998,19 @@ _REQUEST_LINE_RE = re.compile(
 
 
 def _testcase_was_fetched(requests_log: Path, entry_point: str) -> bool:
-    """Whether the testcase's entry point was actually served.
+    """Check whether the server logged a successful request for the entry point.
 
-    Replaces the `loaded_uri` field, which was sampled from
-    `selectedBrowser.currentURI` immediately after the load was *started* and
-    so raced navigation, reading `about:blank` for entry points the server
-    had in fact served with a 200. Its true-negative rate was zero: it never
-    once correctly reported a load that did not happen.
+    The check matches an HTTP 200 GET by decoded path, ignoring the query
+    string. The server log can confirm the response even if the browser has
+    yet to update its current page URL. A successful response does not
+    establish that the page's script ran.
 
     Args:
-        requests_log: The testcase server's request log.
-        entry_point: The testcase-relative name the browser loads first.
+        requests_log: Testcase server's HTTP request log.
+        entry_point: Testcase-relative name of the file opened first.
 
     Returns:
-        True when the log records a 200 for the entry point.
+        True if the matching GET succeeded, or False if absent or unreadable.
     """
     try:
         text = requests_log.read_text(encoding="utf-8", errors="replace")
@@ -1002,11 +1029,20 @@ def _testcase_was_fetched(requests_log: Path, entry_point: str) -> bool:
 
 
 def _wait_for_crash(log_dir: Path, proc: subprocess.Popen[bytes], timeout: int) -> bool:
-    """Poll for a sanitizer report until the timeout.
+    """Wait for a sanitizer log, shutdown of the Felt launcher, or the deadline.
+
+    The poll checks for an AddressSanitizer report so a crash can end the
+    test window early. The evaluator reads reports separately for crash
+    details and probes the browser for a hang if no report appeared.
+
+    Args:
+        log_dir: Directory where the process tree writes sanitizer reports.
+        proc: Subprocess handle for the Felt UI or its display wrapper.
+        timeout: Number of seconds to poll for a report.
 
     Returns:
-        True if the time limit expired without one, which is the `timed_out`
-        sense `browser_evaluator` uses.
+        False if a report file is seen, or True if the wait ends before one
+        is detected.
     """
     deadline = time.time() + timeout
     while time.time() < deadline:

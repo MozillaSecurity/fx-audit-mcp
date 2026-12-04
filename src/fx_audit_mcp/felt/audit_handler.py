@@ -60,17 +60,23 @@ from felt_tests import ConsoleHttpHandler  # type: ignore[import-not-found]
 
 
 class AuditConsoleHandler(ConsoleHttpHandler):  # type: ignore[misc]
-    """ConsoleHttpHandler plus the DLP module route and injectable prefs."""
+    """Extend the mock Firefox Enterprise console with test settings and fixtures.
+
+    This handler uses the checkout's mock console for sign-in and extends its
+    HTTP responses with per-run preferences, policies, Firefox Account data,
+    and a content-analysis module. This lets testcases configure the browser
+    through the same console it uses during enterprise sign-in.
+    """
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's dispatch name
-        """Serve the DLP module; delegate everything else to the fork."""
+        """Serve content-analysis module downloads and delegate other GET requests."""
         if wants_dlp_wasm(self.path):
             self._serve_dlp_wasm()
             return
         super().do_GET()
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's dispatch name
-        """Serve the FxA account endpoint; delegate everything else."""
+        """Serve Firefox Account requests and delegate other POST requests."""
         if wants_account(self.path):
             self._serve_account()
             return
@@ -83,12 +89,17 @@ class AuditConsoleHandler(ConsoleHttpHandler):  # type: ignore[misc]
         status: str = "Success",
         contentType: str | None = None,  # noqa: N803 - the fork's spelling
     ) -> None:
-        """Add the run's prefs and policies on the way out.
+        """Add test preferences and policies to successful console replies.
 
-        Overriding the shared reply helper rather than reimplementing
-        `/api/browser/config` and `/api/browser/policies` keeps the fork
-        responsible for the rest of those responses, which is most of what
-        makes a session work.
+        For HTTP 200 replies from the configuration and policy endpoints, this
+        override merges the run's settings into the inherited response. That
+        keeps the session fields the checkout's console supplies.
+
+        Args:
+            payload: Response body produced by the underlying handler.
+            code: HTTP status code.
+            status: HTTP reason phrase.
+            contentType: Optional response media type.
         """
         if code == 200:
             if wants_config(self.path):
@@ -102,20 +113,12 @@ class AuditConsoleHandler(ConsoleHttpHandler):  # type: ignore[misc]
         super().reply(payload, code, status, contentType)
 
     def _serve_account(self) -> None:
-        """Answer the account fetch with the run's FxA account data.
+        """Return mock Firefox Account data after the console authenticates the request.
 
-        Authenticated: `getFxAccountData` posts it with a bearer token, and
-        the authenticated stock endpoints check it the same way. (Not all of
-        them do -- `/api/browser/config` and the token endpoint do not -- but
-        an account payload is the kind that should.)
-
-        The body is read whether or not it parses. That is hygiene rather
-        than a live requirement today: the fork's handler never raises
-        `protocol_version`, so it stays HTTP/1.0 and closes every connection,
-        and an unread body cannot desynchronise a next request that does not
-        exist. It matters if that is ever raised to HTTP/1.1 -- note the
-        `check_auth` rejection path returns without reading, so the handler
-        would need revisiting as a whole rather than just here.
+        The handler passes a device ID from the request to
+        `build_account_response` so the fixture can carry the browser's own ID.
+        A missing or unparseable body still gets the default account data, with
+        any configured overrides.
         """
         if not self.check_auth():
             return
@@ -143,12 +146,11 @@ class AuditConsoleHandler(ConsoleHttpHandler):  # type: ignore[misc]
         )
 
     def _serve_dlp_wasm(self) -> None:
-        """Answer the module fetch with the configured WebAssembly bytes.
+        """Serve the content-analysis WebAssembly module after authentication.
 
-        Authenticated like its siblings: ConsoleClient fetches it with a
-        bearer token, and answering an unauthenticated request would make this
-        the one endpoint that does not, which is exactly the sort of
-        divergence an audit should not introduce into its own harness.
+        The handler reads the configured data loss prevention fixture and sends
+        it as bytes so the console's usual text encoding cannot alter the
+        module. A missing module produces HTTP 404.
         """
         if not self.check_auth():
             return
