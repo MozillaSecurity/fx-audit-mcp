@@ -296,6 +296,54 @@ def _default_dlp_wasm(firefox_root: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _stage(testcase_dir: Path, name: str, src: Path) -> Path:
+    """Copy *src* in as *name*, refusing a name that leaves the directory.
+
+    `file_paths` keys are attacker-shaped: they come from whatever built the
+    testcase. `testcase_dir / name` honours an absolute name and resolves
+    `..`, so an unchecked key writes anywhere this process can.
+
+    Normalisation is grizzly's `TestCase.sanitize_path`, the same rule
+    `browser_evaluator` gets for free from `add_from_file`: it strips a
+    leading separator, rejects traversal, and folds backslashes so a Windows
+    name cannot mean something different here. The containment check after it
+    is belt and braces -- it costs nothing and does not depend on grizzly's
+    rule staying exactly as it is.
+
+    Args:
+        testcase_dir: Directory the testcase is served from.
+        name: The key from `file_paths`.
+        src: File to copy.
+
+    Returns:
+        The path written.
+
+    Raises:
+        ValueError: *name* does not land inside *testcase_dir*.
+    """
+    # Imported here for the same reason as the callers' imports: module scope
+    # would pull in grizzly.
+    from grizzly.common.storage import (  # pylint: disable=import-outside-toplevel
+        TestCase,
+    )
+
+    try:
+        safe = TestCase.sanitize_path(name)
+    except ValueError as exc:
+        raise ValueError(
+            f"file_paths key {name!r} is not a usable name: {exc}"
+        ) from exc
+    dst = (testcase_dir / safe).resolve()
+    if not dst.is_relative_to(testcase_dir.resolve()):
+        raise ValueError(
+            f"file_paths key {name!r} would write outside the testcase"
+            f" directory, at {dst}"
+        )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    return dst
+
+
 def _require_enterprise_build(firefox_binary: Path) -> None:
     """Refuse a build that has no Felt to sign in to.
 
@@ -646,9 +694,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     testcase_dir = work / "testcase"
     testcase_dir.mkdir()
     for name, src in file_paths.items():
-        dst = testcase_dir / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
+        _stage(testcase_dir, name, src)
 
     wasm = dlp_wasm if dlp_wasm is not None else _default_dlp_wasm(firefox_root)
     console = FeltConsole(

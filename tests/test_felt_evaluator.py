@@ -28,6 +28,7 @@ from fx_audit_mcp.felt.evaluator import (
     _managed_profile_port_file,
     _reject_blocked_prefs,
     _require_enterprise_build,
+    _stage,
     _submit_idp_form,
     _testcase_was_fetched,
     _TestcaseServer,
@@ -753,3 +754,64 @@ class TestWaitForCrashPolling:
 
         mocker.patch("time.sleep")
         assert _wait_for_crash(tmp_path, _Proc(), timeout=30) is False
+
+
+class TestStage:
+    """`file_paths` keys are attacker-shaped, so staging must contain them.
+
+    `testcase_dir / name` honours an absolute name and resolves `..`, so an
+    unchecked key writes anywhere this process can. `browser_evaluator` gets
+    the same rule for free from grizzly's `add_from_file`.
+    """
+
+    def _dirs(self, tmp_path: Path) -> tuple[Path, Path]:
+        tc = tmp_path / "work" / "testcase"
+        tc.mkdir(parents=True)
+        src = tmp_path / "payload.txt"
+        src.write_text("PAYLOAD", encoding="utf-8")
+        return tc, src
+
+    def test_an_ordinary_name_is_staged(self, tmp_path: Path) -> None:
+        tc, src = self._dirs(tmp_path)
+        assert _stage(tc, "index.html", src).relative_to(tc) == Path("index.html")
+
+    def test_a_subdirectory_is_created(self, tmp_path: Path) -> None:
+        tc, src = self._dirs(tmp_path)
+        assert _stage(tc, "sub/a.js", src).relative_to(tc) == Path("sub/a.js")
+
+    def test_an_absolute_name_is_made_relative(self, tmp_path: Path) -> None:
+        """Same as grizzly: the leading separator is stripped, not honoured."""
+        tc, src = self._dirs(tmp_path)
+        assert _stage(tc, "/tmp/pwned.html", src).relative_to(tc) == Path(
+            "tmp/pwned.html"
+        )
+        assert not Path("/tmp/pwned.html").exists()
+
+    @pytest.mark.parametrize(
+        "name", ["../escaped.html", "a/../../escaped.html", "..\\escaped.html"]
+    )
+    def test_traversal_is_refused(self, tmp_path: Path, name: str) -> None:
+        """Backslashes too: a Windows-shaped name must not mean something
+        different here."""
+        tc, src = self._dirs(tmp_path)
+        with pytest.raises(ValueError, match="file_paths key"):
+            _stage(tc, name, src)
+        assert not (tc.parent / "escaped.html").exists()
+
+    def test_the_refusal_names_the_key(self, tmp_path: Path) -> None:
+        tc, src = self._dirs(tmp_path)
+        with pytest.raises(ValueError, match=r"\.\./escaped\.html"):
+            _stage(tc, "../escaped.html", src)
+
+    def test_containment_is_checked_even_if_normalisation_lets_one_through(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """The second layer does not depend on grizzly's rule staying as it is."""
+        tc, src = self._dirs(tmp_path)
+        mocker.patch(
+            "grizzly.common.storage.TestCase.sanitize_path",
+            return_value="../slipped.html",
+        )
+        with pytest.raises(ValueError, match="outside the testcase directory"):
+            _stage(tc, "innocent.html", src)
+        assert not (tc.parent / "slipped.html").exists()
