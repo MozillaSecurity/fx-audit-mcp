@@ -501,6 +501,43 @@ class TestBrowserEvaluator:
         assert not list(temp_root.iterdir())
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "request_args",
+        [
+            {"ubsan_options": {"fast_unwind_on_fatal": "invalid"}},
+            {"ubsan_options": {"halt_on_error": 0}},
+            {"asan_options": {"halt_on_error": 0}},
+            {"prefs": {"blocked.pref": True}},
+        ],
+    )
+    async def test_rejected_request_allocates_nothing(
+        self,
+        request_args: dict[str, dict[str, str | int | bool]],
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ) -> None:
+        """A refused option or pref raises before the testcase is copied."""
+        firefox_binary = tmp_path / "firefox"
+        firefox_binary.touch()
+        mocker.patch.object(
+            be_module, "_load_pref_blocklist", return_value=["blocked.pref"]
+        )
+        build: MagicMock = mocker.patch.object(be_module, "_build_testcase")
+        target: MagicMock = mocker.patch.object(be_module, "_FxAuditFirefoxTarget")
+
+        with pytest.raises(ValueError):
+            await browser_evaluator(
+                file_paths={"test.html": tmp_path / "test.html"},
+                entry_point="test.html",
+                firefox_binary=firefox_binary,
+                **request_args,
+            )
+        # Neither is cleaned up until the run starts, so a request refused
+        # after either exists would strand a temp directory.
+        build.assert_not_called()
+        target.assert_not_called()
+
+    @pytest.mark.anyio
     async def test_launch_timeout_removes_empty_log_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
     ) -> None:

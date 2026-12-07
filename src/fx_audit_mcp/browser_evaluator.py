@@ -501,9 +501,9 @@ async def browser_evaluator(  # pragma: no cover
             change what is reported or how the process ends are rejected.
         ubsan_options: Optional UBSan runtime options applied on top of the
             harness defaults, as ``{"option": value}``. Only
-            ``fast_unwind_on_fatal`` is accepted. It matters for a build
-            whose only sanitizer runtime is UBSan's (a libFuzzer build
-            without ASan), where a crash is reported as
+            ``fast_unwind_on_fatal`` is accepted, as a boolean. It matters
+            for a build whose only sanitizer runtime is UBSan's (a libFuzzer
+            build without ASan), where a crash is reported as
             ``UndefinedBehaviorSanitizer: SEGV``: the default unwinder can
             fault when the program counter is not mapped, which ends the
             report after its header line, and ``{"fast_unwind_on_fatal": 1}``
@@ -523,6 +523,13 @@ async def browser_evaluator(  # pragma: no cover
     """
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
+
+    # Refuse a bad request before anything is allocated: the testcase copy and
+    # the target are only cleaned up once the run below has started. The
+    # options are merged for real further down, over the target's environment.
+    asan_options_env(asan_options)
+    ubsan_options_env(ubsan_options)
+    _check_pref_blocklist(prefs, _load_pref_blocklist())
 
     testcase = _build_testcase(file_paths, entry_point)
 
@@ -563,7 +570,6 @@ async def browser_evaluator(  # pragma: no cover
     # Always generate prefs.js from the prefpicker template, plus any
     # user-supplied custom prefs on top. These are set on the target profile
     # (not the testcase) so they don't appear in testcase dump output.
-    _check_pref_blocklist(prefs, _load_pref_blocklist())
     with tempfile.TemporaryDirectory(prefix="fx_audit_prefs_") as prefs_dir:
         prefs_path = Path(prefs_dir) / "prefs.js"
         template = PrefPicker.lookup_template("browser-fuzzing.yml")
