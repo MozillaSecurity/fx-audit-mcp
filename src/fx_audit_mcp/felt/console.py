@@ -148,6 +148,22 @@ class FeltConsole:
             stderr=(self._log_path.open("wb") if self._log_path else subprocess.PIPE),
         )
 
+        # Any failure past this point leaves a launcher running, so stop it
+        # on the way out. The two expected failures below call stop()
+        # themselves; this covers everything else.
+        try:
+            return self._await_ports(port_file)
+        except Exception:
+            self.stop()
+            raise
+
+    def _await_ports(self, port_file: Path) -> ConsoleEndpoints:
+        """Block until the launcher publishes both bound ports.
+
+        Raises:
+            RuntimeError: The servers exited, or never bound in time.
+        """
+        assert self._proc is not None
         deadline = time.time() + BIND_TIMEOUT_S
         while time.time() < deadline:
             if port_file.exists():

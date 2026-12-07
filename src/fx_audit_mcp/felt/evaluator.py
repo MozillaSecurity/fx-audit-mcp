@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -338,6 +339,32 @@ def _stage(testcase_dir: Path, name: str, src: Path) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     return dst
+
+
+def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Stop *proc* and anything it started.
+
+    `xvfb-run` is a wrapper: signalling it alone leaves the Firefox under
+    test and the Xvfb server running. It is launched into its own process
+    group so the whole tree can be signalled at once; off Linux there is no
+    wrapper and no group, so the process is signalled directly.
+
+    Args:
+        proc: The launched process.
+    """
+
+    def signal_tree(sig: int) -> None:
+        if sys.platform == "linux":
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(os.getpgid(proc.pid), sig)
+                return
+        proc.send_signal(sig)
+
+    signal_tree(signal.SIGTERM)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=20)
+    if proc.poll() is None:
+        signal_tree(signal.SIGKILL)
 
 
 def _require_enterprise_build(firefox_binary: Path) -> None:
@@ -804,6 +831,9 @@ async def felt_browser_evaluator(  # pragma: no cover
         with stderr_path.open("wb") as stderr_fh, stdout_path.open("wb") as stdout_fh:
             # Not a context manager: the browser outlives this block and is
             # terminated explicitly below.
+            # Own process group: `proc` is the xvfb-run wrapper, and
+            # signalling it leaves the Firefox and Xvfb it started behind.
+            # Each leaked run costs an X server until the host is recycled.
             proc = subprocess.Popen(  # pylint: disable=consider-using-with
                 [
                     *launcher,
@@ -812,6 +842,7 @@ async def felt_browser_evaluator(  # pragma: no cover
                     str(profile),
                     "-marionette",
                 ],
+                start_new_session=sys.platform == "linux",
                 env=env,
                 stdout=stdout_fh,
                 stderr=stderr_fh,
@@ -889,11 +920,7 @@ async def felt_browser_evaluator(  # pragma: no cover
                 child.close()
     finally:
         if proc is not None and proc.poll() is None:
-            proc.terminate()
-            with suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=20)
-            if proc.poll() is None:
-                proc.kill()
+            _terminate_tree(proc)
         console.stop()
         server.stop()
 

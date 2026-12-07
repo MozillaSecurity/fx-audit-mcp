@@ -7,6 +7,7 @@ can be got wrong without one are here.
 
 import inspect
 import json
+import signal
 import socket
 import urllib.request
 from pathlib import Path
@@ -30,6 +31,7 @@ from fx_audit_mcp.felt.evaluator import (
     _require_enterprise_build,
     _stage,
     _submit_idp_form,
+    _terminate_tree,
     _testcase_was_fetched,
     _TestcaseServer,
     _wait_for_crash,
@@ -815,3 +817,49 @@ class TestStage:
         with pytest.raises(ValueError, match="outside the testcase directory"):
             _stage(tc, "innocent.html", src)
         assert not (tc.parent / "slipped.html").exists()
+
+
+class TestTerminateTree:
+    """`xvfb-run` is a wrapper, so signalling it alone leaks what it started."""
+
+    def _proc(self, mocker: MockerFixture, alive_after_term: bool = False) -> object:
+        proc = mocker.MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None if alive_after_term else 0
+        return proc
+
+    def test_the_group_is_signalled_on_linux(self, mocker: MockerFixture) -> None:
+        mocker.patch("sys.platform", "linux")
+        mocker.patch("os.getpgid", return_value=4242)
+        killpg = mocker.patch("os.killpg")
+        _terminate_tree(self._proc(mocker))
+        assert killpg.call_args_list[0].args == (4242, signal.SIGTERM)
+
+    def test_a_survivor_is_killed(self, mocker: MockerFixture) -> None:
+        """Firefox ignoring SIGTERM must not keep an X server alive."""
+        mocker.patch("sys.platform", "linux")
+        mocker.patch("os.getpgid", return_value=4242)
+        killpg = mocker.patch("os.killpg")
+        _terminate_tree(self._proc(mocker, alive_after_term=True))
+        assert [c.args[1] for c in killpg.call_args_list] == [
+            signal.SIGTERM,
+            signal.SIGKILL,
+        ]
+
+    def test_off_linux_the_process_is_signalled_directly(
+        self, mocker: MockerFixture
+    ) -> None:
+        """No xvfb-run wrapper there, so there is no group to signal."""
+        mocker.patch("sys.platform", "darwin")
+        killpg = mocker.patch("os.killpg")
+        proc = self._proc(mocker)
+        _terminate_tree(proc)
+        killpg.assert_not_called()
+        proc.send_signal.assert_called_once_with(signal.SIGTERM)
+
+    def test_a_group_that_is_already_gone_is_not_an_error(
+        self, mocker: MockerFixture
+    ) -> None:
+        mocker.patch("sys.platform", "linux")
+        mocker.patch("os.getpgid", side_effect=ProcessLookupError)
+        _terminate_tree(self._proc(mocker))

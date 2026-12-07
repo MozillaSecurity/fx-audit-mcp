@@ -294,3 +294,23 @@ class TestStartDrivesTheLauncher:
         endpoints = FeltConsole(self._checkout(tmp_path)).start()
         assert endpoints.console_url == "http://localhost:9"
         assert state["calls"] >= 2
+
+    def test_an_unexpected_failure_does_not_strand_the_launcher(
+        self, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Orphaned servers keep their ports and collide with the next run."""
+
+        mocker.patch("json.loads", side_effect=RuntimeError("boom"))
+        stop = mocker.patch.object(FeltConsole, "stop")
+        console = FeltConsole(self._checkout(tmp_path))
+
+        def capture(c: list[str], **_k: Any) -> Any:
+            Path(c[c.index("--port-file") + 1]).write_text("{}", encoding="utf-8")
+            proc = mocker.MagicMock()
+            proc.poll.return_value = None
+            return proc
+
+        mocker.patch("subprocess.Popen", side_effect=capture)
+        with pytest.raises(RuntimeError, match="boom"):
+            console.start()
+        stop.assert_called_once()

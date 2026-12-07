@@ -17,14 +17,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import time
 import uuid
+from contextlib import suppress
 from multiprocessing import Process, Value
 from pathlib import Path
+from typing import Any
+
+
+def _raise_on_sigterm(_signum: int, _frame: object) -> None:
+    """Turn SIGTERM into an exception so `main`'s teardown runs.
+
+    `FeltConsole.stop()` terminates this process. Without a handler that is
+    an immediate kill, the `finally` below never executes, and the two
+    server processes are orphaned still holding their ports -- which a
+    later run on the same machine then collides with.
+    """
+    raise KeyboardInterrupt
 
 
 def main() -> int:
+    signal.signal(signal.SIGTERM, _raise_on_sigterm)
     ap = argparse.ArgumentParser()
     ap.add_argument("--port-file", required=True, type=Path)
     args = ap.parse_args()
@@ -112,6 +127,29 @@ def main() -> int:
     )
     sso.start()
 
+    # From here on every exit tears the servers down -- the early returns
+    # below used to leave the surviving one running.
+    try:
+        return _serve_until_stopped(
+            args, console, sso, console_port, sso_port, cookie_name, cookie_value
+        )
+    finally:
+        for proc in (console, sso):
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
+
+def _serve_until_stopped(
+    args: argparse.Namespace,
+    console: Process,
+    sso: Process,
+    console_port: Any,
+    sso_port: Any,
+    cookie_name: Any,
+    cookie_value: Any,
+) -> int:
+    """Publish the bound ports, then block until the servers stop."""
     # serve() binds port 0 and writes the result back into the shared Value, so
     # both are zero until each server is actually listening.
     deadline = time.time() + 60
@@ -141,15 +179,9 @@ def main() -> int:
         flush=True,
     )
 
-    try:
+    with suppress(KeyboardInterrupt):
         console.join()
         sso.join()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        for proc in (console, sso):
-            if proc.is_alive():
-                proc.terminate()
     return 0
 
 
