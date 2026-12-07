@@ -53,6 +53,12 @@ ALLOWED_ASAN_OPTIONS = frozenset(
 # the frames. Either way the header, and with it the verdict, is the same.
 ALLOWED_UBSAN_OPTIONS = frozenset({"fast_unwind_on_fatal"})
 
+# The spellings the sanitizer runtime parses as a boolean, mapped to the one
+# written into the option string. Any other value makes the runtime exit while
+# it parses its flags, before the target has run a line, and an evaluator
+# would report that exit as a crash.
+_BOOLEAN_VALUES = {"1": "1", "true": "1", "yes": "1", "0": "0", "false": "0", "no": "0"}
+
 # A value is a bare number, a bool, or a short token: never a path, a colon
 # or a space, which the option syntax would misparse.
 _VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -63,6 +69,7 @@ def _merged_options(
     allowed: frozenset[str],
     options: Mapping[str, str | int | bool] | None,
     existing: str | None,
+    booleans: frozenset[str] = frozenset(),
 ) -> str | None:
     """Return the option string that applies *options* over *existing*.
 
@@ -72,6 +79,8 @@ def _merged_options(
         options: Caller-supplied options. Booleans become ``1``/``0``.
         existing: The option string already in force, kept for every key the
             caller does not name.
+        booleans: The names in *allowed* whose value must be a boolean, in any
+            spelling the runtime parses; it is written as ``1`` or ``0``.
 
     Returns:
         The merged option string, or None when *options* is empty.
@@ -92,6 +101,12 @@ def _merged_options(
         text = str(int(value)) if isinstance(value, bool) else str(value)
         if not _VALUE_RE.match(text):
             raise ValueError(f"{name} option {key} has a malformed value: {text!r}")
+        if key in booleans:
+            if text not in _BOOLEAN_VALUES:
+                raise ValueError(
+                    f"{name} option {key} takes a boolean (1 or 0), not {text!r}"
+                )
+            text = _BOOLEAN_VALUES[text]
         merged.add(key, text, overwrite=True)
     return str(merged)
 
@@ -126,7 +141,8 @@ def ubsan_options_env(
 
     Args:
         options: Caller-supplied options, each key in
-            :data:`ALLOWED_UBSAN_OPTIONS`. Booleans become ``1``/``0``.
+            :data:`ALLOWED_UBSAN_OPTIONS`. Every one is a boolean, written
+            as ``1`` or ``0`` whichever spelling the caller used.
         existing: The ``UBSAN_OPTIONS`` already in force (from the
             environment), kept for every key the caller does not name.
 
@@ -135,6 +151,13 @@ def ubsan_options_env(
         caller leaves the environment untouched.
 
     Raises:
-        ValueError: An option is not allowed or its value is malformed.
+        ValueError: An option is not allowed, or its value is malformed or
+            not a boolean.
     """
-    return _merged_options("UBSAN", ALLOWED_UBSAN_OPTIONS, options, existing)
+    return _merged_options(
+        "UBSAN",
+        ALLOWED_UBSAN_OPTIONS,
+        options,
+        existing,
+        booleans=ALLOWED_UBSAN_OPTIONS,
+    )

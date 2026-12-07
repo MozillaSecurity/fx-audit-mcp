@@ -60,3 +60,22 @@ def test_ubsan_options_beyond_the_unwinder_are_rejected(option: str) -> None:
     assert option not in ALLOWED_UBSAN_OPTIONS
     with pytest.raises(ValueError, match=f"UBSAN options not allowed: {option}"):
         ubsan_options_env({option: "1"})
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [(True, "1"), (1, "1"), ("yes", "1"), (False, "0"), (0, "0"), ("false", "0")],
+)
+def test_ubsan_unwinder_option_is_written_as_one_or_zero(
+    value: str | int | bool, written: str
+) -> None:
+    """Every boolean spelling the runtime parses reaches it as 1 or 0."""
+    merged = ubsan_options_env({"fast_unwind_on_fatal": value})
+    assert merged == f"fast_unwind_on_fatal={written}"
+
+
+@pytest.mark.parametrize("value", ["invalid", "True", 2, "on"])
+def test_ubsan_unwinder_option_refuses_a_non_boolean(value: str | int) -> None:
+    """A value the runtime would exit on while parsing its flags is refused."""
+    with pytest.raises(ValueError, match="fast_unwind_on_fatal takes a boolean"):
+        ubsan_options_env({"fast_unwind_on_fatal": value})
