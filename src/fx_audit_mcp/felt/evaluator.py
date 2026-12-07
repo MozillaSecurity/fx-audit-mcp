@@ -49,11 +49,7 @@ from urllib.parse import unquote
 
 from ffpuppet.helpers import SANDBOX_ENV_VARS
 
-from ..crash_logs import (
-    _categorize_logs,
-    _crashed_process_fields,
-    _extract_crash_pids,
-)
+from ..crash_logs import _categorize_logs, _crashed_process_fields
 from ..models import BrowserCrashInfo
 from ..sanitizer_options import asan_options_env
 from .console import FeltConsole
@@ -935,7 +931,8 @@ async def felt_browser_evaluator(  # pragma: no cover
     )
 
     logs = _categorize_logs(log_dir)
-    crash_pids = _extract_crash_pids(logs.crashdata)
+    # A report is a crash whether or not a pid can be read out of it.
+    crashed = bool(logs.crashdata)
     # parent_pid is None because the Felt UI's pid is not the spawned
     # browser's parent -- Felt launches that itself. Attribution does not
     # depend on it: _crashed_process_fields recovers every parent from the
@@ -943,7 +940,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     # Felt UI and the browser under test alike.
     fields = _crashed_process_fields(logs, parent_pid=None)
     return BrowserCrashInfo(
-        crashed=bool(crash_pids),
+        crashed=crashed,
         timed_out=timed_out,
         logs=logs,
         **fields,
