@@ -16,11 +16,8 @@ import pytest
 from ffpuppet.helpers import SANDBOX_ENV_VARS
 from pytest_mock import MockerFixture
 
-from fx_audit_mcp.browser_evaluator import (
-    _categorize_logs,
-    _extract_crash_pids,
-    browser_evaluator,
-)
+from fx_audit_mcp.browser_evaluator import browser_evaluator
+from fx_audit_mcp.crash_logs import _categorize_logs, _extract_crash_pids
 from fx_audit_mcp.felt.evaluator import (
     FELT_UI_REMOTE_TYPE_JS,
     OPEN_TESTCASE_IN_FELT_UI_JS,

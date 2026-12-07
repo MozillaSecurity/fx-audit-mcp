@@ -18,17 +18,19 @@ from pytest_mock import MockerFixture
 from fx_audit_mcp.browser_evaluator import (
     PREF_BLOCKLIST_ENV,
     _build_testcase,
-    _categorize_logs,
     _check_felt_launch,
     _check_pref_blocklist,
-    _crashed_process_fields,
-    _extract_child_ptypes,
-    _extract_crash_pids,
     _FxAuditFirefoxTarget,
     _load_ignored_signatures,
     _load_pref_blocklist,
     browser_evaluator,
     package_testcase,
+)
+from fx_audit_mcp.crash_logs import (
+    _categorize_logs,
+    _crashed_process_fields,
+    _extract_child_ptypes,
+    _extract_crash_pids,
 )
 from fx_audit_mcp.logs import LOG_DIR_PREFIX
 from fx_audit_mcp.models import CrashLogPaths

@@ -49,6 +49,11 @@ from urllib.parse import unquote
 
 from ffpuppet.helpers import SANDBOX_ENV_VARS
 
+from ..crash_logs import (
+    _categorize_logs,
+    _crashed_process_fields,
+    _extract_crash_pids,
+)
 from ..models import BrowserCrashInfo
 from ..sanitizer_options import asan_options_env
 from .console import FeltConsole
@@ -579,13 +584,6 @@ async def felt_browser_evaluator(  # pragma: no cover
         ValueError: `prefs` names a pref on the FIREFOX_PREF_BLOCKLIST file,
             or an `asan_options` entry is not allowed or malformed.
     """
-    # Imported here to keep the module importable without grizzly installed.
-    from ..browser_evaluator import (  # pylint: disable=import-outside-toplevel
-        _categorize_logs,
-        _crashed_process_fields,
-        _extract_crash_pids,
-    )
-
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
     _require_enterprise_build(firefox_binary)
