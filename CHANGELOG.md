@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v4.3.0 (2026-12-07)
+
+### Bug Fixes
+
+- Refuse a non-boolean UBSAN unwinder value and bad requests before allocating
+  ([`b54eb3e`](https://github.com/MozillaSecurity/fx-audit-mcp/commit/b54eb3eb287d01427e3ff1b71c753a499aafa367))
+
+### Continuous Integration
+
+- Update GitHub Actions
+  ([`54be759`](https://github.com/MozillaSecurity/fx-audit-mcp/commit/54be7595f374840bb660b28e62aaafcc37ec314c))
+
+- Use published setup-uv release
+  ([`eccf1e9`](https://github.com/MozillaSecurity/fx-audit-mcp/commit/eccf1e98e19f8c27f9122f9c24a81db3f03daaed))
+
+### Features
+
+- Accept an allowlisted UBSAN_OPTIONS unwinder option on the evaluators
+  ([`7603e2e`](https://github.com/MozillaSecurity/fx-audit-mcp/commit/7603e2ea8e25a51c584a736de43549f556534710))
+
+
 ## v4.2.0 (2026-11-10)
 
 ### Features
