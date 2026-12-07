@@ -693,8 +693,16 @@ async def felt_browser_evaluator(  # pragma: no cover
 
     testcase_dir = work / "testcase"
     testcase_dir.mkdir()
-    for name, src in file_paths.items():
-        _stage(testcase_dir, name, src)
+    staged = {_stage(testcase_dir, name, src).name for name, src in file_paths.items()}
+    # Checked before anything launches, as `browser_evaluator` does. The
+    # server would otherwise answer the entry point with a 404 and the run
+    # would report a clean no-crash result for a testcase that never loaded.
+    if (testcase_dir / entry_point).name not in staged or not (
+        testcase_dir / entry_point
+    ).is_file():
+        raise ValueError(
+            f"entry_point '{entry_point}' not found in file_paths: {sorted(file_paths)}"
+        )
 
     wasm = dlp_wasm if dlp_wasm is not None else _default_dlp_wasm(firefox_root)
     console = FeltConsole(
