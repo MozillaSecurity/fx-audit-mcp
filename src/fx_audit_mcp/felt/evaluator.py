@@ -881,7 +881,10 @@ async def felt_browser_evaluator(  # pragma: no cover
             # were chasing a hang; one escalated the timeout 30 -> 60 -> 180
             # against a browser that was perfectly healthy. Ask the browser
             # instead: an unresponsive child is the real thing this is for.
-            timed_out = window_expired and not _child_responsive(child)
+            # `driver`, not `child`: under attacker_process="felt_ui" the
+            # testcase ran in the Felt UI, so probing the spawned browser
+            # asks the wrong process whether it is alive.
+            timed_out = window_expired and not _child_responsive(driver)
             with suppress(Exception):
                 child.close()
     finally:
