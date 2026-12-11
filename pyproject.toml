@@ -23,7 +23,7 @@ dependencies = [
     # grizzly-framework would let that list drift out from under us silently.
     "ffpuppet>=1.1.0",
     "fuzzmanager>=0.9.1",
-    "grizzly-framework>=1.3.0",
+    "grizzly-framework>=1.5.2",
     "prefpicker>=2.25.0",
     "pydantic>=2.7",
 ]
