@@ -863,3 +863,41 @@ class TestTerminateTree:
         mocker.patch("sys.platform", "linux")
         mocker.patch("os.getpgid", side_effect=ProcessLookupError)
         _terminate_tree(self._proc(mocker))
+
+
+class TestConsoleLogIsNotCrashData:
+    """`log_console.txt` is written on every run, so it cannot mean "crashed".
+
+    The categoriser filed anything not named stderr/stdout as crash data. The
+    Felt console writes `log_console.txt` during startup, so `crashdata` was
+    non-empty on every run and a `bool(crashdata)` crash flag was true even
+    when nothing had crashed.
+    """
+
+    def test_the_console_log_is_classified_as_stderr(self, tmp_path: Path) -> None:
+        (tmp_path / "log_console.txt").write_text("console output\n")
+        logs = _categorize_logs(tmp_path)
+        assert [Path(p).name for p in logs.stderr] == ["log_console.txt"]
+        assert not logs.crashdata
+
+    def test_a_clean_run_with_console_output_has_no_crash_data(
+        self, tmp_path: Path
+    ) -> None:
+        """The exact shape of a normally completed Felt run."""
+        (tmp_path / "log_console.txt").write_text("startup\nshutdown\n")
+        (tmp_path / "log_stdout_requests.txt").write_text("GET /t.html 200\n")
+        (tmp_path / "log_stdout_session.txt").write_text("testcase_fetched=1\n")
+        logs = _categorize_logs(tmp_path)
+        assert not logs.crashdata
+
+    def test_a_report_without_a_pid_marker_is_still_crash_data(
+        self, tmp_path: Path
+    ) -> None:
+        """Crash evidence must not depend on a pid being parseable out of it."""
+        (tmp_path / "log_console.txt").write_text("console output\n")
+        (tmp_path / "log_ffp_asan.4242").write_text(
+            "AddressSanitizer: SEGV on unknown address\n"
+        )
+        logs = _categorize_logs(tmp_path)
+        assert [Path(p).name for p in logs.crashdata] == ["log_ffp_asan.4242"]
+        assert _extract_crash_pids(logs.crashdata) == []

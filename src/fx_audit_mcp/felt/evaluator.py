@@ -961,8 +961,10 @@ async def felt_browser_evaluator(  # pragma: no cover
     )
 
     logs = _categorize_logs(log_dir)
-    # A report is a crash whether or not a pid can be read out of it.
-    crashed = bool(logs.crashdata)
+    # A report is a crash whether or not a pid can be read out of it -- but an
+    # empty file is not a report. Sanitizers create log_path eagerly, so file
+    # presence alone says nothing; the content does.
+    crashed = any(Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata)
     # parent_pid is None because the Felt UI's pid is not the spawned
     # browser's parent -- Felt launches that itself. Attribution does not
     # depend on it: _crashed_process_fields recovers every parent from the

@@ -306,7 +306,11 @@ def _categorize_logs(log_dir: Path) -> CrashLogPaths:
         if not path.is_file():
             continue
         log_name = path.name.lower()
-        if "stderr" in log_name:
+        if "stderr" in log_name or "console" in log_name:
+            # The Felt console's log is written on every run, crash or not, and
+            # the catch-all below would file it as crash data -- which made
+            # `crashed` true for every clean Felt run. It is console output, so
+            # it belongs with stderr.
             paths["stderr"].append(str(path))
         elif "stdout" in log_name:
             paths["stdout"].append(str(path))
