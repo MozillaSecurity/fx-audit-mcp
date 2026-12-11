@@ -388,17 +388,40 @@ def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
         proc: The launched process.
     """
 
+    # Taken at entry, not looked up later: the process was started with
+    # `start_new_session=True`, so on Linux it leads its own group and the
+    # group id is its pid. `os.getpgid(proc.pid)` would raise once the
+    # wrapper has exited, which is exactly when the group still matters.
+    pgid = proc.pid if sys.platform == "linux" else None
+
     def signal_tree(sig: int) -> None:
-        if sys.platform == "linux":
+        if pgid is not None:
             with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(os.getpgid(proc.pid), sig)
-                return
-        proc.send_signal(sig)
+                os.killpg(pgid, sig)
+            return
+        with suppress(ProcessLookupError, OSError):
+            proc.send_signal(sig)
+
+    def still_running() -> bool:
+        """Whether anything in the tree is left, wrapper or not."""
+        if pgid is None:
+            return proc.poll() is None
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OSError):
+            return True
+        return True
 
     signal_tree(signal.SIGTERM)
     with suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=20)
-    if proc.poll() is None:
+    # Escalate on whether the group still holds a process, not on whether the
+    # wrapper exited. `xvfb-run` exits on SIGTERM while a child that ignores
+    # it survives; keying off `proc.poll()` skipped the SIGKILL in exactly
+    # that case and left the browser and its X server running.
+    if still_running():
         signal_tree(signal.SIGKILL)
 
 

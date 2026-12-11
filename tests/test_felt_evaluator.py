@@ -839,13 +839,41 @@ class TestTerminateTree:
     def test_a_survivor_is_killed(self, mocker: MockerFixture) -> None:
         """Firefox ignoring SIGTERM must not keep an X server alive."""
         mocker.patch("sys.platform", "linux")
-        mocker.patch("os.getpgid", return_value=4242)
         killpg = mocker.patch("os.killpg")
         _terminate_tree(self._proc(mocker, alive_after_term=True))
-        assert [c.args[1] for c in killpg.call_args_list] == [
-            signal.SIGTERM,
-            signal.SIGKILL,
-        ]
+        sent = [c.args[1] for c in killpg.call_args_list]
+        assert sent[0] == signal.SIGTERM
+        assert sent[-1] == signal.SIGKILL
+
+    def test_a_child_outliving_the_wrapper_is_still_killed(
+        self, mocker: MockerFixture
+    ) -> None:
+        """The case `proc.poll()` could not see.
+
+        `xvfb-run` exits on SIGTERM, so the wrapper reports a clean status
+        while the browser it started ignores the signal and survives.
+        Escalation must follow the group, not the wrapper.
+        """
+        mocker.patch("sys.platform", "linux")
+        killpg = mocker.patch("os.killpg")
+        proc = self._proc(mocker)
+        proc.poll.return_value = 0  # the wrapper is gone
+        _terminate_tree(proc)
+        assert signal.SIGKILL in [c.args[1] for c in killpg.call_args_list]
+
+    def test_an_empty_group_is_not_escalated_to(
+        self, mocker: MockerFixture
+    ) -> None:
+        """Nothing left means no SIGKILL."""
+        mocker.patch("sys.platform", "linux")
+
+        def killpg(_pgid: int, sig: int) -> None:
+            if sig == 0:
+                raise ProcessLookupError
+
+        kp = mocker.patch("os.killpg", side_effect=killpg)
+        _terminate_tree(self._proc(mocker))
+        assert signal.SIGKILL not in [c.args[1] for c in kp.call_args_list]
 
     def test_off_linux_the_process_is_signalled_directly(
         self, mocker: MockerFixture
