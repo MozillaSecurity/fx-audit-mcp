@@ -44,7 +44,7 @@ import time
 from contextlib import suppress
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 from urllib.parse import unquote
 
@@ -291,6 +291,32 @@ def _default_dlp_wasm(firefox_root: Path) -> Path | None:
         / "content_analysis_wasm.wasm"
     )
     return candidate if candidate.is_file() else None
+
+
+def _sanitize_relpath(name: str) -> str:
+    """The staged relative path *name* refers to, as a posix string.
+
+    Shares grizzly's normalisation with :func:`_stage` so that a name is
+    resolved to the same file on both sides: staging and the entry-point
+    check must not be able to disagree about what a key means.
+
+    Args:
+        name: A `file_paths` key or an `entry_point`.
+
+    Returns:
+        The normalised path, relative to the testcase directory.
+
+    Raises:
+        ValueError: *name* is absolute, traverses upwards, or is otherwise
+            not a usable testcase path.
+    """
+    # Imported here for the same reason as the callers' imports: module scope
+    # would pull in grizzly.
+    from grizzly.common.storage import (  # pylint: disable=import-outside-toplevel
+        TestCase,
+    )
+
+    return PurePosixPath(TestCase.sanitize_path(name)).as_posix()
 
 
 def _stage(testcase_dir: Path, name: str, src: Path) -> Path:
@@ -716,13 +742,22 @@ async def felt_browser_evaluator(  # pragma: no cover
 
     testcase_dir = work / "testcase"
     testcase_dir.mkdir()
-    staged = {_stage(testcase_dir, name, src).name for name, src in file_paths.items()}
-    # Checked before anything launches, as `browser_evaluator` does. The
-    # server would otherwise answer the entry point with a 404 and the run
-    # would report a clean no-crash result for a testcase that never loaded.
-    if (testcase_dir / entry_point).name not in staged or not (
-        testcase_dir / entry_point
-    ).is_file():
+    root = testcase_dir.resolve()
+    staged = {
+        _stage(testcase_dir, name, src).resolve().relative_to(root).as_posix()
+        for name, src in file_paths.items()
+    }
+    # Checked before anything launches, as `browser_evaluator` does, and
+    # against the full relative path rather than the basename. Matching on
+    # the basename let the two halves pass for different files: an entry
+    # point of `../felt-ui-profile/user.js` matched a staged `assets/user.js`
+    # by name while `is_file()` succeeded against the generated profile
+    # outside the directory, and the server then answered it with a 404.
+    try:
+        wanted = _sanitize_relpath(entry_point)
+    except ValueError as exc:
+        raise ValueError(f"entry_point {entry_point!r} is not a usable name: {exc}") from exc
+    if wanted not in staged:
         raise ValueError(
             f"entry_point '{entry_point}' not found in file_paths: {sorted(file_paths)}"
         )

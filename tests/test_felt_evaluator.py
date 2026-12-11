@@ -901,3 +901,34 @@ class TestConsoleLogIsNotCrashData:
         logs = _categorize_logs(tmp_path)
         assert [Path(p).name for p in logs.crashdata] == ["log_ffp_asan.4242"]
         assert _extract_crash_pids(logs.crashdata) == []
+
+
+class TestEntryPointMustMatchAStagedPath:
+    """The entry-point check matched a basename, so its two halves could
+    pass for different files.
+
+    `staged` held basenames only, and the existence check ran against
+    `testcase_dir / entry_point` without normalising it. An entry point of
+    `../felt-ui-profile/user.js` matched a staged `assets/user.js` by name
+    while `is_file()` succeeded against the generated profile outside the
+    directory. Felt accepted it and the server answered it with a 404.
+    """
+
+    def test_a_traversing_entry_point_is_refused(self, tmp_path: Path) -> None:
+        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
+
+        with pytest.raises(ValueError):
+            _sanitize_relpath("../felt-ui-profile/user.js")
+
+    def test_a_basename_match_is_not_enough(self, tmp_path: Path) -> None:
+        """`assets/user.js` staged must not satisfy an entry point of `user.js`."""
+        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
+
+        staged = {"assets/user.js"}
+        assert _sanitize_relpath("user.js") not in staged
+
+    def test_the_full_relative_path_matches(self, tmp_path: Path) -> None:
+        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
+
+        staged = {"assets/user.js"}
+        assert _sanitize_relpath("assets/user.js") in staged
