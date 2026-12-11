@@ -13,6 +13,10 @@ Configuration is via environment variables:
   FX_AUDIT_ENABLE_DIFFERENTIAL — when set to a non-empty value, register
                            js_shell_differential_evaluator; off by default,
                            so differential testing is opt-in per server
+  FX_AUDIT_ENABLE_FELT   — when set to a non-empty value, register
+                           felt_browser_evaluator; off by default, since it
+                           needs a Firefox Enterprise build and the fork's
+                           checkout and is useless without both
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from fastmcp import FastMCP
 from .browser_evaluator import browser_evaluator, package_testcase
 from .build_firefox import build_firefox
 from .build_nss import build_nss
+from .felt.evaluator import felt_browser_evaluator
 from .js_shell_differential_evaluator import js_shell_differential_evaluator
 from .js_shell_evaluator import js_shell_evaluator
 from .nss_gtest_evaluator import nss_gtest_evaluator
@@ -36,6 +41,7 @@ if TYPE_CHECKING:
 
 # Environment variable gating js_shell_differential_evaluator registration.
 DIFFERENTIAL_ENV = "FX_AUDIT_ENABLE_DIFFERENTIAL"
+FELT_ENV = "FX_AUDIT_ENABLE_FELT"
 
 # Suppress grizzly's verbose logging (but allow CRITICAL and ERROR)
 getLogger("grizzly").setLevel(ERROR)
@@ -46,9 +52,12 @@ getLogger("sapphire").setLevel(ERROR)
 def create_server() -> FastMCP:
     """Build the fx-audit server, registering tools per the environment.
 
-    The differential evaluator is only registered when DIFFERENTIAL_ENV is set
-    to a non-empty value, so a caller that has not opted into differential
-    testing never shows the tool to its agent.
+    Two tools are opt-in, each behind a non-empty environment variable, so a
+    caller that has not asked for them never shows them to its agent:
+    `js_shell_differential_evaluator` behind DIFFERENTIAL_ENV, and
+    `felt_browser_evaluator` behind FELT_ENV. The Felt evaluator needs a
+    Firefox Enterprise build *and* the fork's checkout to do anything at all,
+    so on a mozilla-central setup it is only ever a tool that refuses.
     """
     server = FastMCP("fx-audit")
     tools: list[Callable[..., object]] = [
@@ -60,7 +69,9 @@ def create_server() -> FastMCP:
         nss_gtest_evaluator,
     ]
     if os.environ.get(DIFFERENTIAL_ENV):
-        tools.insert(2, js_shell_differential_evaluator)
+        tools.insert(1, js_shell_differential_evaluator)
+    if os.environ.get(FELT_ENV):
+        tools.insert(1, felt_browser_evaluator)
     for fn in tools:
         server.tool(fn)
     return server

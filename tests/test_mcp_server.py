@@ -6,7 +6,13 @@ import pytest
 from pytest_mock import MockerFixture
 
 from fx_audit_mcp.browser_evaluator import browser_evaluator
-from fx_audit_mcp.mcp_server import DIFFERENTIAL_ENV, create_server, main, mcp
+from fx_audit_mcp.mcp_server import (
+    DIFFERENTIAL_ENV,
+    FELT_ENV,
+    create_server,
+    main,
+    mcp,
+)
 
 EXPECTED_TOOLS = {
     "browser_evaluator",
@@ -20,8 +26,9 @@ EXPECTED_TOOLS = {
 
 @pytest.mark.anyio
 async def test_all_tools_registered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """All unconditional tools are registered; the differential tool is not."""
+    """All unconditional tools are registered; the opt-in ones are not."""
     monkeypatch.delenv(DIFFERENTIAL_ENV, raising=False)
+    monkeypatch.delenv(FELT_ENV, raising=False)
     registered = {t.name for t in await create_server().list_tools()}
     assert registered == EXPECTED_TOOLS
 
@@ -31,6 +38,7 @@ async def test_differential_tool_registered_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DIFFERENTIAL_ENV set to a non-empty value registers the differential tool."""
+    monkeypatch.delenv(FELT_ENV, raising=False)
     monkeypatch.setenv(DIFFERENTIAL_ENV, "1")
     registered = {t.name for t in await create_server().list_tools()}
     assert registered == EXPECTED_TOOLS | {"js_shell_differential_evaluator"}
@@ -110,3 +118,29 @@ def test_unexpected_exception_exits_nonzero(
         main()
     assert exc_info.value.code == 1
     assert "boom" in capsys.readouterr().err
+
+
+@pytest.mark.anyio
+async def test_felt_tool_registered_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FELT_ENV set to a non-empty value registers the Felt evaluator.
+
+    Off by default because it needs an enterprise build and the fork's
+    checkout: on a mozilla-central setup it is only ever a tool that refuses.
+    """
+    monkeypatch.delenv(DIFFERENTIAL_ENV, raising=False)
+    monkeypatch.setenv(FELT_ENV, "1")
+    registered = {t.name for t in await create_server().list_tools()}
+    assert registered == EXPECTED_TOOLS | {"felt_browser_evaluator"}
+
+
+@pytest.mark.anyio
+async def test_an_empty_felt_value_does_not_register(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same convention as DIFFERENTIAL_ENV: non-empty, not merely present."""
+    monkeypatch.delenv(DIFFERENTIAL_ENV, raising=False)
+    monkeypatch.setenv(FELT_ENV, "")
+    registered = {t.name for t in await create_server().list_tools()}
+    assert "felt_browser_evaluator" not in registered
