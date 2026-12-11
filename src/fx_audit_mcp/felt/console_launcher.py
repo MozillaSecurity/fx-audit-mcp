@@ -19,6 +19,7 @@ import argparse
 import json
 import signal
 import sys
+import threading
 import time
 import uuid
 from contextlib import suppress
@@ -179,9 +180,22 @@ def _serve_until_stopped(
         flush=True,
     )
 
+    # Shut down when the parent closes our stdin. That signal survives the
+    # mach wrapper; SIGTERM does not -- it stops mach and leaves this process,
+    # and therefore both servers, running. The handler above stays as a
+    # fallback for a direct signal.
+    stop = threading.Event()
+
+    def _wait_for_eof() -> None:
+        with suppress(Exception):
+            sys.stdin.read()
+        stop.set()
+
+    threading.Thread(target=_wait_for_eof, daemon=True).start()
+
     with suppress(KeyboardInterrupt):
-        console.join()
-        sso.join()
+        while not stop.is_set() and console.is_alive() and sso.is_alive():
+            time.sleep(0.2)
     return 0
 
 

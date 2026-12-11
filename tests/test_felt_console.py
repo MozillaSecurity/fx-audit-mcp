@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -65,16 +66,25 @@ class TestStop:
         console.stop()
         console.stop()
 
-    def test_a_live_process_is_terminated(self, tmp_path: Path, mocker: Any) -> None:
+    def test_a_live_process_is_stopped_by_closing_its_stdin(
+        self, tmp_path: Path, mocker: Any
+    ) -> None:
+        """Closing stdin is the signal; a signal is not.
+
+        `terminate()` reaches mach, the wrapper. Its Python child never sees
+        it, so the launcher's teardown does not run and both servers are left
+        holding their ports.
+        """
         console = FeltConsole(tmp_path)
         proc = mocker.MagicMock()
         proc.poll.return_value = None
         console._proc = proc
         console.stop()
-        proc.terminate.assert_called_once()
+        proc.stdin.close.assert_called_once()
+        proc.terminate.assert_not_called()
         assert console._proc is None
 
-    def test_a_process_that_ignores_terminate_is_killed(
+    def test_a_process_that_ignores_eof_is_terminated_then_killed(
         self, tmp_path: Path, mocker: Any
     ) -> None:
         console = FeltConsole(tmp_path)
@@ -83,6 +93,8 @@ class TestStop:
         proc.wait.side_effect = subprocess.TimeoutExpired(cmd="mach", timeout=15)
         console._proc = proc
         console.stop()
+        proc.stdin.close.assert_called_once()
+        proc.terminate.assert_called_once()
         proc.kill.assert_called_once()
 
     def test_an_already_exited_process_is_not_signalled(
@@ -314,3 +326,52 @@ class TestStartDrivesTheLauncher:
         with pytest.raises(RuntimeError, match="boom"):
             console.start()
         stop.assert_called_once()
+
+
+class TestShutdownReachesThroughAWrapper:
+    """The leak this fixes, reproduced through a real subprocess wrapper.
+
+    `FeltConsole.stop()` signalled `mach`, which is a wrapper: its Python
+    child never received the signal, so the launcher's teardown never ran and
+    the console and SSO servers survived holding their ports. The wrapper
+    here stands in for mach -- a process that execs a child and passes its
+    own stdin down. Closing stdin from the top reaches the grandchild; that
+    is the property the fix depends on.
+    """
+
+    WRAPPER = (
+        "import subprocess,sys\n"
+        "c = subprocess.Popen([sys.executable, sys.argv[1]])\n"
+        "sys.exit(c.wait())\n"
+    )
+    CHILD = (
+        "import sys, pathlib\n"
+        "sys.stdin.read()\n"
+        "pathlib.Path(sys.argv[0] + '.exited').write_text('1')\n"
+    )
+
+    def test_closing_stdin_tears_down_the_whole_chain(self, tmp_path: Path) -> None:
+        wrapper = tmp_path / "wrapper.py"
+        child = tmp_path / "child.py"
+        wrapper.write_text(self.WRAPPER)
+        child.write_text(self.CHILD)
+
+        proc = subprocess.Popen(  # pylint: disable=consider-using-with
+            [sys.executable, str(wrapper), str(child)],
+            stdin=subprocess.PIPE,
+        )
+        try:
+            # Still running: the grandchild is blocked reading stdin.
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
+            assert not (tmp_path / "child.py.exited").is_file()
+
+            assert proc.stdin is not None
+            proc.stdin.close()
+            assert proc.wait(timeout=15) == 0
+            # The grandchild ran its teardown, two levels below the close.
+            assert (tmp_path / "child.py.exited").is_file()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)

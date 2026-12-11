@@ -31,6 +31,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -139,6 +140,7 @@ class FeltConsole:
                 ACCOUNT_ENV: json.dumps(self._account),
                 **({DLP_WASM_ENV: str(self._dlp_wasm)} if self._dlp_wasm else {}),
             },
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             # BaseHTTPRequestHandler logs every request here and the harness does
             # not silence it, so this is the server-side request log. Keeping it
@@ -205,11 +207,22 @@ class FeltConsole:
     def stop(self) -> None:
         """Terminate the servers; safe to call more than once."""
         if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
+            # Closing stdin is the shutdown signal that actually arrives.
+            # `terminate()` signals mach, the wrapper; its Python child never
+            # sees it, so the launcher's handler does not run and the console
+            # and SSO servers are left holding their ports for the next run to
+            # collide with. Signals remain the fallback if EOF is ignored.
+            with suppress(Exception):
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
             try:
                 self._proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
         self._proc = None
         if self._tmp is not None:
             self._tmp.cleanup()
