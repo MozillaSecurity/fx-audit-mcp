@@ -11,6 +11,7 @@ import signal
 import socket
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import get_args, get_type_hints
 
 import pytest
@@ -974,3 +975,30 @@ class TestCrashBeforeMarionetteConnects:
         assert not any(
             Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata
         )
+
+
+class TestUrlForEncodesTheStagedName:
+    """`url_for` interpolated the staged name raw.
+
+    `test#case.html` made the browser treat `#case.html` as a fragment and
+    request `/test`; the server returned 404 for a file it was serving. The
+    server-side half -- Sapphire decoding the path before parsing the URL --
+    is fixed in grizzly 1.5.2; this is the client side.
+    """
+
+    def _url(self, name: str) -> str:
+        from fx_audit_mcp.felt.evaluator import _TestcaseServer
+
+        return _TestcaseServer.url_for(SimpleNamespace(port=8080), name)
+
+    def test_a_hash_is_encoded_rather_than_becoming_a_fragment(self) -> None:
+        assert self._url("test#case.html").endswith("/test%23case.html")
+
+    def test_a_question_mark_is_encoded_rather_than_becoming_a_query(self) -> None:
+        assert self._url("a?b.html").endswith("/a%3Fb.html")
+
+    def test_a_subdirectory_separator_survives(self) -> None:
+        assert self._url("assets/t.html").endswith("/assets/t.html")
+
+    def test_a_space_is_encoded(self) -> None:
+        assert self._url("my file.html").endswith("/my%20file.html")

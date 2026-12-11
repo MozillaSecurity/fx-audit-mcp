@@ -46,7 +46,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Literal
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from ffpuppet.helpers import SANDBOX_ENV_VARS
 
@@ -228,8 +228,17 @@ class _TestcaseServer:
         self._thread.start()
 
     def url_for(self, name: str) -> str:
-        """The URL an entry-point file is served at."""
-        return f"http://127.0.0.1:{self.port}/{name}"
+        """The URL an entry-point file is served at.
+
+        The name is percent-encoded, `/` excepted so a staged subdirectory
+        still reads as a path. Interpolated raw, a name containing `#` became
+        a fragment -- `test#case.html` was requested as `/test` -- and one
+        containing `?` became a query, so the server answered 404 for a file
+        it was holding. Grizzly's companion issue, Sapphire decoding the path
+        before parsing the URL, is fixed upstream in 1.5.2; this is the other
+        half and is ours.
+        """
+        return f"http://127.0.0.1:{self.port}/{quote(name, safe='/')}"
 
     def stop(self) -> None:
         """Shut the server down; safe to call more than once."""
