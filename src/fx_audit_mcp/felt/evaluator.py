@@ -775,6 +775,8 @@ async def felt_browser_evaluator(  # pragma: no cover
     server = _TestcaseServer(testcase_dir, requests_log)
     proc: subprocess.Popen[bytes] | None = None
     remote_type: object = None
+    timed_out = False
+    startup_error: Exception | None = None
     try:
         endpoints = console.start()
         asan_base = f"log_path={log_dir / 'log_ffp_asan'}:detect_leaks=0"
@@ -953,6 +955,12 @@ async def felt_browser_evaluator(  # pragma: no cover
             timed_out = window_expired and not _child_responsive(driver)
             with suppress(Exception):
                 child.close()
+    except Exception as exc:  # pylint: disable=broad-except
+        # Held, not raised. If the browser wrote a sanitizer report and exited
+        # before Marionette could connect, the report is the result the caller
+        # wanted and raising here would throw it away. Re-raised below once the
+        # logs have been read, if they turn out to hold nothing.
+        startup_error = exc
     finally:
         if proc is not None and proc.poll() is None:
             _terminate_tree(proc)
@@ -1000,6 +1008,9 @@ async def felt_browser_evaluator(  # pragma: no cover
     # empty file is not a report. Sanitizers create log_path eagerly, so file
     # presence alone says nothing; the content does.
     crashed = any(Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata)
+    if startup_error is not None and not crashed:
+        # Nothing to report, so the startup failure is the result.
+        raise startup_error
     # parent_pid is None because the Felt UI's pid is not the spawned
     # browser's parent -- Felt launches that itself. Attribution does not
     # depend on it: _crashed_process_fields recovers every parent from the

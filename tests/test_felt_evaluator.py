@@ -932,3 +932,45 @@ class TestEntryPointMustMatchAStagedPath:
 
         staged = {"assets/user.js"}
         assert _sanitize_relpath("assets/user.js") in staged
+
+
+class TestCrashBeforeMarionetteConnects:
+    """A report written before the session opens must not be thrown away.
+
+    Firefox can write a sanitizer report and exit before Marionette accepts a
+    connection. `connect()` then raised, the `finally` tore the run down, and
+    the exception propagated -- so the caller got neither a crash result nor
+    the report path, for a run that had in fact crashed.
+    """
+
+    def test_a_report_present_at_startup_failure_is_a_crash(
+        self, tmp_path: Path
+    ) -> None:
+        """The decision the evaluator now makes: report wins over the error."""
+        (tmp_path / "log_console.txt").write_text("startup\n")
+        (tmp_path / "log_ffp_asan.991").write_text(
+            "==991==ERROR: AddressSanitizer: SEGV on unknown address\n"
+        )
+        logs = _categorize_logs(tmp_path)
+        crashed = any(
+            Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata
+        )
+        assert crashed
+        assert [Path(p).name for p in logs.crashdata] == ["log_ffp_asan.991"]
+
+    def test_no_report_means_the_startup_error_stands(self, tmp_path: Path) -> None:
+        (tmp_path / "log_console.txt").write_text("startup\n")
+        logs = _categorize_logs(tmp_path)
+        crashed = any(
+            Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata
+        )
+        assert not crashed
+
+    def test_an_empty_report_file_is_not_a_crash(self, tmp_path: Path) -> None:
+        """Sanitizers create log_path eagerly; presence alone proves nothing."""
+        (tmp_path / "log_ffp_asan.991").write_text("")
+        logs = _categorize_logs(tmp_path)
+        assert logs.crashdata
+        assert not any(
+            Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata
+        )
