@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .models import CrashLogPaths
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 
 _ASAN_PID_RE = re.compile(r"==(\d+)==ERROR:")
@@ -190,32 +190,51 @@ def _extract_parent_pids(log_paths: list[str]) -> set[int]:
 
 
 def _crashed_process_fields(
-    log_paths: CrashLogPaths, parent_pid: int | None
+    log_paths: CrashLogPaths,
+    parent_pid: int | None,
+    *,
+    streams: Sequence[Literal["stdout", "stderr"]] = ("stderr",),
+    infer_parents: bool = False,
 ) -> dict[str, bool | None]:
     """Determine which process a crash occurred in.
+
+    The two callers have different evidence, so they ask for different
+    attribution. Grizzly hands `browser_evaluator` the parent pid from
+    FFpuppet's own process handle: that is authoritative, and a parsed
+    lifecycle record must not be allowed to name some other pid as the
+    parent, so it takes the defaults and scans only the stream it has always
+    scanned. The Felt evaluator holds no handle on the browser under test --
+    the Felt UI spawns it -- and its stderr logs are empty, so it opts into
+    both streams and into recovering parents from the logs.
 
     Args:
         log_paths: Log files captured for the crash. The ASAN PIDs are read
             from the crashdata logs and resolved against the
-            ChildProcessLifecycle records, which Gecko routes through MOZ_LOG
-            onto stdout -- both streams are scanned, because the stderr logs
-            are empty in every Felt session and attribution read only those.
+            ChildProcessLifecycle records found in *streams*.
         parent_pid: PID of the Firefox parent process, or None when the caller
-            does not know it. Parents are also recovered from the logs, so
-            None no longer means parent crashes go unattributed.
+            does not know it.
+        streams: Which captured streams hold the lifecycle records. Gecko
+            routes MOZ_LOG onto stdout, so a caller that captures it there
+            must say so; the default is stderr alone, where grizzly's
+            FFpuppet target puts them.
+        infer_parents: Recover parent pids from the MOZ_LOG prefix of the
+            launch records, in addition to *parent_pid*. Needed when the
+            caller cannot know every parent -- a Felt run has two, and the
+            one that matters was never launched by the harness. Leave it off
+            when the caller already knows the parent, since a log line is
+            page-influenced and the pid it carries is then a downgrade.
 
     Returns:
         The BrowserCrashInfo process flags. Multiple processes can crash in a
         single run, so more than one flag can be True. A parent-only crash
         reports every child process flag as False. Child flags are only False
         once every crashing PID has been attributed: any PID that is neither
-        the parent nor carries a launch record in stderr leaves the
-        unidentified child flags None, so an unresolved crash is not reported
-        as having happened in none of these processes -- and leaves
-        crashed_parent None too when the parent set was inferred from the
-        logs rather than supplied, since the unplaced pid may be a parent
-        whose own launch record was never written. When crashdata carries
-        no ASAN PID marker at all, every flag is None.
+        the parent nor carries a launch record leaves the unidentified child
+        flags None, so an unresolved crash is not reported as having happened
+        in none of these processes -- and leaves crashed_parent None too when
+        the parent set was inferred rather than supplied, since the unplaced
+        pid may be a parent whose own launch record was never written. When
+        crashdata carries no ASAN PID marker at all, every flag is None.
     """
     crash_pids = _extract_crash_pids(log_paths.crashdata)
     if not crash_pids:
@@ -227,25 +246,24 @@ def _crashed_process_fields(
     if parent_pid is None:
         pfields["crashed_parent"] = None
 
-    # Both streams: ChildProcessLifecycle goes through MOZ_LOG, which this
-    # harness captures on stdout. Reading stderr alone left crashed_parent
-    # null for every Felt session -- the crash was detected, the process
-    # never identified.
     # The harness's own derived logs are excluded: log_stdout_requests.txt is
     # a verbatim transcript of attacker-chosen request lines, and
     # log_stdout_session.txt echoes caller-supplied strings.
     lifecycle_logs = [
         path
-        for path in (*log_paths.stdout, *log_paths.stderr)
+        for stream in streams
+        for path in getattr(log_paths, stream)
         if not path.endswith(("_requests.txt", "_session.txt"))
     ]
     child_ptypes = _extract_child_ptypes(lifecycle_logs)
-    # A pid that logged as Child is not a parent, whatever a launch record
-    # claims. This is what stops a page promoting its own content crash to a
-    # parent crash, since anchoring alone cannot (see _CHILD_LAUNCH_RE).
-    parent_pids = _extract_parent_pids(lifecycle_logs) - _extract_child_prefix_pids(
-        lifecycle_logs
-    )
+    parent_pids: set[int] = set()
+    if infer_parents:
+        # A pid that logged as Child is not a parent, whatever a launch record
+        # claims. This is what stops a page promoting its own content crash to
+        # a parent crash, since anchoring alone cannot (see _CHILD_LAUNCH_RE).
+        parent_pids = _extract_parent_pids(lifecycle_logs) - _extract_child_prefix_pids(
+            lifecycle_logs
+        )
     if parent_pid is not None:
         parent_pids.add(parent_pid)
     if parent_pids:
@@ -276,7 +294,7 @@ def _crashed_process_fields(
         # confident negative about the one pid this function just admitted it
         # cannot place. A caller-supplied parent_pid is authoritative, so the
         # negative stands in that case.
-        if parent_pid is None:
+        if parent_pid is None and infer_parents:
             pfields["crashed_parent"] = pfields["crashed_parent"] or None
 
     return pfields

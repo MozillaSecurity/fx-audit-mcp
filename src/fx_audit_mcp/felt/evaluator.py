@@ -788,7 +788,9 @@ async def felt_browser_evaluator(  # pragma: no cover
     try:
         wanted = _sanitize_relpath(entry_point)
     except ValueError as exc:
-        raise ValueError(f"entry_point {entry_point!r} is not a usable name: {exc}") from exc
+        raise ValueError(
+            f"entry_point {entry_point!r} is not a usable name: {exc}"
+        ) from exc
     if wanted not in staged:
         raise ValueError(
             f"entry_point '{entry_point}' not found in file_paths: {sorted(file_paths)}"
@@ -1039,16 +1041,24 @@ async def felt_browser_evaluator(  # pragma: no cover
     # A report is a crash whether or not a pid can be read out of it -- but an
     # empty file is not a report. Sanitizers create log_path eagerly, so file
     # presence alone says nothing; the content does.
-    crashed = any(Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata)
+    crashed = any(
+        Path(p).is_file() and Path(p).stat().st_size > 0 for p in logs.crashdata
+    )
     if startup_error is not None and not crashed:
         # Nothing to report, so the startup failure is the result.
         raise startup_error
     # parent_pid is None because the Felt UI's pid is not the spawned
-    # browser's parent -- Felt launches that itself. Attribution does not
-    # depend on it: _crashed_process_fields recovers every parent from the
-    # MOZ_LOG prefix on the ChildProcessLifecycle records, which covers the
-    # Felt UI and the browser under test alike.
-    fields = _crashed_process_fields(logs, parent_pid=None)
+    # browser's parent -- Felt launches that itself. infer_parents recovers
+    # every parent from the MOZ_LOG prefix on the ChildProcessLifecycle
+    # records instead, which covers the Felt UI and the browser under test
+    # alike. Those records arrive on stdout here, and the stderr logs of a
+    # Felt session are empty, so both streams are scanned.
+    fields = _crashed_process_fields(
+        logs,
+        parent_pid=None,
+        streams=("stdout", "stderr"),
+        infer_parents=True,
+    )
     return BrowserCrashInfo(
         crashed=crashed,
         timed_out=timed_out,

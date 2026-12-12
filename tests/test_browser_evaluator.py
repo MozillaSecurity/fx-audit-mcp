@@ -951,16 +951,15 @@ class TestCrashedProcessFields:
                 _PARENT_PID,
                 {"crashed_parent": None, "crashed_gpu": None},
             ),
-            # Parent PID not supplied by the caller. It is still resolved,
-            # from the MOZ_LOG prefix on the launch record, so the parent can
-            # be positively ruled out rather than reported unknown. This case
-            # expected None while attribution depended on the caller knowing
-            # the pid; the Felt evaluator never does.
+            # Parent PID not supplied and inference not asked for: the child
+            # is still typed from its launch record, but nothing is claimed
+            # about the parent. Recovering it from the MOZ_LOG prefix is the
+            # Felt opt-in, covered in TestLifecycleRecordsOnStdout.
             (
                 _GPU_LAUNCH_LOG,
                 _GPU_CRASH_LOG,
                 None,
-                {"crashed_parent": False, "crashed_gpu": True},
+                {"crashed_parent": None, "crashed_gpu": True},
             ),
             # A lifecycle record with no parent prefix is not trusted, so
             # nothing is resolved from it. The prefix is required because
@@ -1016,6 +1015,20 @@ class TestIgnoredSignatures:
         assert len(sigs) == 1
 
 
+def _felt_fields(
+    logs: CrashLogPaths, parent_pid: int | None = None
+) -> dict[str, bool | None]:
+    """Attribution with the inputs the Felt evaluator asks for.
+
+    Felt's lifecycle records arrive on stdout and it holds no handle on the
+    browser under test, so it scans both streams and recovers the parents
+    from the records themselves. `browser_evaluator` takes the defaults.
+    """
+    return _crashed_process_fields(
+        logs, parent_pid, streams=("stdout", "stderr"), infer_parents=True
+    )
+
+
 class TestLifecycleRecordsOnStdout:
     """Attribution must read the stream Gecko actually writes these to.
 
@@ -1038,7 +1051,7 @@ class TestLifecycleRecordsOnStdout:
         logs = _write_grizzly_logs(
             tmp_path, stdout=self._STDOUT, crashdata=self._CHILD_CRASH
         )
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_content"] is True
         assert fields["crashed_parent"] is False
 
@@ -1052,7 +1065,7 @@ class TestLifecycleRecordsOnStdout:
         logs = _write_grizzly_logs(
             tmp_path, stdout=self._STDOUT, crashdata=self._PARENT_CRASH
         )
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_parent"] is True
         assert fields["crashed_content"] is False
 
@@ -1061,12 +1074,12 @@ class TestLifecycleRecordsOnStdout:
         logs = _write_grizzly_logs(
             tmp_path, stderr=self._STDOUT, crashdata=self._CHILD_CRASH
         )
-        assert _crashed_process_fields(logs, parent_pid=None)["crashed_content"] is True
+        assert _felt_fields(logs)["crashed_content"] is True
 
     def test_no_records_leaves_parent_unresolved(self, tmp_path: Path) -> None:
         """With nothing to go on, say so rather than claiming not-the-parent."""
         logs = _write_grizzly_logs(tmp_path, crashdata=self._CHILD_CRASH)
-        assert _crashed_process_fields(logs, parent_pid=None)["crashed_parent"] is None
+        assert _felt_fields(logs)["crashed_parent"] is None
 
 
 class TestLifecycleRecordsAreNotForgeable:
@@ -1097,7 +1110,7 @@ class TestLifecycleRecordsAreNotForgeable:
             stdout=self._REAL + self._FORGED,
             crashdata="==8107==ERROR: AddressSanitizer: heap-use-after-free\n",
         )
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_parent"] is False
         assert fields["crashed_content"] is True
 
@@ -1108,7 +1121,7 @@ class TestLifecycleRecordsAreNotForgeable:
             stdout=self._REAL + self._FORGED,
             crashdata="==31337==ERROR: AddressSanitizer: heap-use-after-free\n",
         )
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_content"] is None
         assert fields["crashed_parent"] is None
 
@@ -1125,7 +1138,7 @@ class TestLifecycleRecordsAreNotForgeable:
             stdout=self._REAL,
             crashdata="==9000==ERROR: AddressSanitizer: SEGV on unknown address\n",
         )
-        assert _crashed_process_fields(logs, parent_pid=None)["crashed_parent"] is None
+        assert _felt_fields(logs)["crashed_parent"] is None
 
     def test_supplied_parent_pid_still_rules_the_parent_out(
         self, tmp_path: Path
@@ -1136,7 +1149,68 @@ class TestLifecycleRecordsAreNotForgeable:
             stdout=self._REAL,
             crashdata="==9000==ERROR: AddressSanitizer: SEGV on unknown address\n",
         )
-        assert _crashed_process_fields(logs, parent_pid=8001)["crashed_parent"] is False
+        assert _felt_fields(logs, parent_pid=8001)["crashed_parent"] is False
+
+
+class TestCallerChoosesItsAttributionInputs:
+    """A caller that knows the parent must not have one inferred for it.
+
+    Grizzly gets the parent pid from FFpuppet's process handle, so it is
+    authoritative. Scanning stdout and inferring parents was added for Felt,
+    which has neither; applying it to every caller let a lifecycle record --
+    page-influenced text in a stream Gecko shares with console output --
+    name some other pid as the parent of a grizzly run.
+    """
+
+    _KNOWN_PARENT = 8001
+    # A record that claims the crashing pid is itself a parent.
+    _STDOUT_CLAIM = (
+        "[Parent 9000: IPC I/O Parent]: I/ChildProcessLifecycle "
+        "++PROCESS [pid = 9100] [childID = 2] [type = tab]\n"
+    )
+    _CRASH = "==9000==ERROR: AddressSanitizer: heap-use-after-free\n"
+
+    def test_stdout_record_cannot_name_a_parent_by_default(
+        self, tmp_path: Path
+    ) -> None:
+        """The defaults do not read stdout, so the claim is never seen."""
+        logs = _write_grizzly_logs(
+            tmp_path, stdout=self._STDOUT_CLAIM, crashdata=self._CRASH
+        )
+        fields = _crashed_process_fields(logs, self._KNOWN_PARENT)
+        assert fields["crashed_parent"] is False
+        # 9000 was not placed, so the child flags stay unknown rather than
+        # claiming the crash happened in none of these processes.
+        assert fields["crashed_content"] is None
+
+    def test_record_on_the_scanned_stream_still_cannot_add_a_parent(
+        self, tmp_path: Path
+    ) -> None:
+        """Inference is the opt-in, not the stream: stderr behaves the same."""
+        logs = _write_grizzly_logs(
+            tmp_path, stderr=self._STDOUT_CLAIM, crashdata=self._CRASH
+        )
+        assert _crashed_process_fields(logs, self._KNOWN_PARENT)["crashed_parent"] is (
+            False
+        )
+
+    def test_felt_opts_in_and_gets_the_inferred_parent(self, tmp_path: Path) -> None:
+        """The behaviour Felt needs is still available, by asking for it."""
+        logs = _write_grizzly_logs(
+            tmp_path, stdout=self._STDOUT_CLAIM, crashdata=self._CRASH
+        )
+        assert _felt_fields(logs)["crashed_parent"] is True
+
+    def test_child_typing_follows_the_chosen_streams(self, tmp_path: Path) -> None:
+        """Only the streams the caller named are read, for types too."""
+        launch = (
+            "[Parent 8001: Main Thread]: I/ChildProcessLifecycle "
+            "++PROCESS [pid = 8107] [childID = 1] [type = gpu]\n"
+        )
+        crash = "==8107==ERROR: AddressSanitizer: heap-use-after-free\n"
+        logs = _write_grizzly_logs(tmp_path, stdout=launch, crashdata=crash)
+        assert _crashed_process_fields(logs, self._KNOWN_PARENT)["crashed_gpu"] is None
+        assert _felt_fields(logs, parent_pid=self._KNOWN_PARENT)["crashed_gpu"] is True
 
 
 class TestForgeryViaNewlineInjection:
@@ -1175,7 +1249,7 @@ class TestForgeryViaNewlineInjection:
             stdout=self._REAL + self._CHILD + wrapper + self._FORGE,
             crashdata=self._CRASH,
         )
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_parent"] is False
         assert fields["crashed_content"] is True
 
@@ -1190,7 +1264,7 @@ class TestForgeryViaNewlineInjection:
             stdout=self._REAL + self._CHILD + retype,
             crashdata=self._CRASH,
         )
-        assert _crashed_process_fields(logs, parent_pid=None)["crashed_content"] is True
+        assert _felt_fields(logs)["crashed_content"] is True
 
     def test_genuine_pid_reuse_still_retypes(self, tmp_path: Path) -> None:
         """An exit record makes the next launch legitimate; it must still win."""
@@ -1201,7 +1275,7 @@ class TestForgeryViaNewlineInjection:
             "++PROCESS [pid = 10214] [childID = 6] [type = gpu]\n"
         )
         logs = _write_grizzly_logs(tmp_path, stdout=stdout, crashdata=self._CRASH)
-        fields = _crashed_process_fields(logs, parent_pid=None)
+        fields = _felt_fields(logs)
         assert fields["crashed_gpu"] is True
         assert fields["crashed_content"] is False
 
@@ -1210,4 +1284,4 @@ class TestForgeryViaNewlineInjection:
         (tmp_path / "log_stdout_requests.txt").write_text(self._FORGE)
         (tmp_path / "log_ffp_asan_0.txt").write_text(self._CRASH)
         logs = _categorize_logs(tmp_path)
-        assert _crashed_process_fields(logs, parent_pid=None)["crashed_parent"] is None
+        assert _felt_fields(logs)["crashed_parent"] is None
