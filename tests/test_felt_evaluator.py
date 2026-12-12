@@ -861,9 +861,7 @@ class TestTerminateTree:
         _terminate_tree(proc)
         assert signal.SIGKILL in [c.args[1] for c in killpg.call_args_list]
 
-    def test_an_empty_group_is_not_escalated_to(
-        self, mocker: MockerFixture
-    ) -> None:
+    def test_an_empty_group_is_not_escalated_to(self, mocker: MockerFixture) -> None:
         """Nothing left means no SIGKILL."""
         mocker.patch("sys.platform", "linux")
 
@@ -943,20 +941,21 @@ class TestEntryPointMustMatchAStagedPath:
     directory. Felt accepted it and the server answered it with a 404.
     """
 
-    def test_a_traversing_entry_point_is_refused(self, tmp_path: Path) -> None:
+    def test_a_traversing_entry_point_is_refused(self) -> None:
+        """A path that leaves the staging directory is rejected outright."""
         from fx_audit_mcp.felt.evaluator import _sanitize_relpath
 
         with pytest.raises(ValueError):
             _sanitize_relpath("../felt-ui-profile/user.js")
 
-    def test_a_basename_match_is_not_enough(self, tmp_path: Path) -> None:
+    def test_a_basename_match_is_not_enough(self) -> None:
         """`assets/user.js` staged must not satisfy an entry point of `user.js`."""
         from fx_audit_mcp.felt.evaluator import _sanitize_relpath
 
         staged = {"assets/user.js"}
         assert _sanitize_relpath("user.js") not in staged
 
-    def test_the_full_relative_path_matches(self, tmp_path: Path) -> None:
+    def test_the_full_relative_path_matches(self) -> None:
         from fx_audit_mcp.felt.evaluator import _sanitize_relpath
 
         staged = {"assets/user.js"}
