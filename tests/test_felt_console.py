@@ -328,6 +328,86 @@ class TestStartDrivesTheLauncher:
         stop.assert_called_once()
 
 
+class TestRelativePathsResolveAgainstOurDirectory:
+    """A relative root was checked here and used over there.
+
+    `start()` verifies `<root>/mach` from the MCP server's own directory,
+    then launches it with `cwd=<root>`. For a relative root that is two
+    different places: `src_checkout/mach` exists from here, and is looked up
+    as `src_checkout/src_checkout/mach` from there. A relative `dlp_wasm`
+    splits the same way -- the caller names a file in their directory, the
+    server reads it from the checkout -- so Felt could serve a different
+    file with the same name.
+    """
+
+    def _checkout(self, root: Path) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "mach").write_text("")
+        harness = root / "testing" / "enterprise"
+        harness.mkdir(parents=True)
+        (harness / "felt_tests.py").write_text("")
+        return root
+
+    def test_a_relative_root_becomes_the_directory_the_caller_meant(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checkout = self._checkout(tmp_path / "src_checkout")
+        monkeypatch.chdir(tmp_path)
+        console = FeltConsole(Path("src_checkout"))
+        assert console._root == checkout.resolve()
+
+    def test_the_mach_command_is_absolute(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: Any
+    ) -> None:
+        """`cwd` is the checkout, so a relative command would miss."""
+        self._checkout(tmp_path / "src_checkout")
+        monkeypatch.chdir(tmp_path)
+        seen: dict[str, Any] = {}
+
+        def fake(cmd: list[str], **kwargs: Any) -> Any:
+            seen["cmd"], seen["cwd"] = cmd, kwargs.get("cwd")
+            target = Path(cmd[cmd.index("--port-file") + 1])
+            target.write_text(
+                json.dumps(
+                    {
+                        "console_port": 1,
+                        "sso_port": 2,
+                        "cookie_name": "n",
+                        "cookie_value": "v",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            proc = mocker.MagicMock()
+            proc.poll.return_value = None
+            return proc
+
+        mocker.patch("subprocess.Popen", side_effect=fake)
+        FeltConsole(Path("src_checkout")).start()
+        assert Path(seen["cmd"][0]).is_absolute()
+        assert Path(seen["cmd"][0]).is_file()
+        # The command resolves from the directory it is launched in.
+        assert (Path(seen["cwd"]) / seen["cmd"][0]).is_file()
+
+    def test_a_relative_dlp_wasm_is_our_file_not_the_checkout_s(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        checkout = self._checkout(tmp_path / "src_checkout")
+        ours = tmp_path / "content_analysis_wasm.wasm"
+        ours.write_bytes(b"ours")
+        (checkout / "content_analysis_wasm.wasm").write_bytes(b"theirs")
+        monkeypatch.chdir(tmp_path)
+        console = FeltConsole(
+            Path("src_checkout"), dlp_wasm=Path("content_analysis_wasm.wasm")
+        )
+        assert console.dlp_wasm == ours.resolve()
+        assert console.dlp_wasm is not None
+        assert console.dlp_wasm.read_bytes() == b"ours"
+
+    def test_no_dlp_wasm_stays_none(self, tmp_path: Path) -> None:
+        assert FeltConsole(self._checkout(tmp_path)).dlp_wasm is None
+
+
 class TestShutdownReachesThroughAWrapper:
     """The leak this fixes, reproduced through a real subprocess wrapper.
 

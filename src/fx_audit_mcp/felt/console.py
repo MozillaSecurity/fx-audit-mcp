@@ -68,7 +68,12 @@ class FeltConsole:
 
     Args:
         firefox_root: The Firefox Enterprise checkout. Must contain `mach` and
-            `testing/enterprise/felt_tests.py`.
+            `testing/enterprise/felt_tests.py`. Resolved against this
+            process's working directory, since the servers run with the
+            checkout as theirs.
+        dlp_wasm: WebAssembly module to answer the DLP fetch with, resolved
+            the same way and exposed as `dlp_wasm` so a caller can record
+            which file was actually served.
     """
 
     def __init__(
@@ -80,11 +85,19 @@ class FeltConsole:
         dlp_wasm: Path | None = None,
         account: Mapping[str, object] | None = None,
     ):
-        self._root = Path(firefox_root)
+        # Resolved, not stored as given. `mach` is launched with
+        # `cwd=self._root`, so a relative root made the command relative to
+        # itself: `src_checkout/mach` looked up from inside `src_checkout`,
+        # i.e. `src_checkout/src_checkout/mach`, after an existence check
+        # against the server's own directory had already passed. A relative
+        # dlp_wasm has the same split -- checked here, read by a server whose
+        # cwd is the checkout -- so it is resolved against this process's
+        # directory too, where the caller meant it.
+        self._root = Path(firefox_root).resolve()
         self._log_path = log_path
         self._extra_prefs = dict(extra_prefs or {})
         self._extra_policies = dict(extra_policies or {})
-        self._dlp_wasm = dlp_wasm
+        self.dlp_wasm = Path(dlp_wasm).resolve() if dlp_wasm is not None else None
         self._account = dict(account or {})
         self._proc: subprocess.Popen[bytes] | None = None
         self._tmp: TemporaryDirectory[str] | None = None
@@ -138,7 +151,7 @@ class FeltConsole:
                 PREFS_ENV: json.dumps(self._extra_prefs),
                 POLICIES_ENV: json.dumps(self._extra_policies),
                 ACCOUNT_ENV: json.dumps(self._account),
-                **({DLP_WASM_ENV: str(self._dlp_wasm)} if self._dlp_wasm else {}),
+                **({DLP_WASM_ENV: str(self.dlp_wasm)} if self.dlp_wasm else {}),
             },
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,

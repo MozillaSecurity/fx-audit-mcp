@@ -1020,7 +1020,7 @@ async def felt_browser_evaluator(  # pragma: no cover
         f"remote_type: {remote_type}\n"
         f"extra_prefs: {sorted((prefs or {}).items())}\n"
         f"extra_policies: {sorted(policies or {})}\n"
-        f"dlp_wasm_served: {wasm}\n"
+        f"dlp_wasm_served: {console.dlp_wasm}\n"
         f"account_overrides: {sorted((account or {}).items())}\n"
         f"enable_sandbox: {enable_sandbox}\n"
         f"attacker_process: {attacker_process}\n"
@@ -1033,7 +1033,10 @@ async def felt_browser_evaluator(  # pragma: no cover
         "      the testcase was not served over HTTP and the security context\n"
         "      is wrong. testcase_fetched comes from the server's own request\n"
         "      log, so it says whether the document was served, not whether\n"
-        "      script in it ran.\n",
+        "      script in it ran. dlp_wasm_served is the path the console\n"
+        "      resolved and served, not the argument it was given: a\n"
+        "      relative one names a different file depending on whose\n"
+        "      working directory reads it.\n",
         encoding="utf-8",
     )
 
