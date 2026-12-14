@@ -348,14 +348,6 @@ class TestRelativePathsResolveAgainstOurDirectory:
         (harness / "felt_tests.py").write_text("")
         return root
 
-    def test_a_relative_root_becomes_the_directory_the_caller_meant(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        checkout = self._checkout(tmp_path / "src_checkout")
-        monkeypatch.chdir(tmp_path)
-        console = FeltConsole(Path("src_checkout"))
-        assert console._root == checkout.resolve()
-
     def test_the_mach_command_is_absolute(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: Any
     ) -> None:

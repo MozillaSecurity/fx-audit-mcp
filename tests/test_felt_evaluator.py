@@ -35,6 +35,7 @@ from fx_audit_mcp.felt.evaluator import (
     _reject_reserved_prefs,
     _report_settled,
     _require_enterprise_build,
+    _sanitize_relpath,
     _sanitizer_env,
     _settle_report,
     _stage,
@@ -1165,21 +1166,15 @@ class TestEntryPointMustMatchAStagedPath:
 
     def test_a_traversing_entry_point_is_refused(self) -> None:
         """A path that leaves the staging directory is rejected outright."""
-        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
-
         with pytest.raises(ValueError):
             _sanitize_relpath("../felt-ui-profile/user.js")
 
     def test_a_basename_match_is_not_enough(self) -> None:
         """`assets/user.js` staged must not satisfy an entry point of `user.js`."""
-        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
-
         staged = {"assets/user.js"}
         assert _sanitize_relpath("user.js") not in staged
 
     def test_the_full_relative_path_matches(self) -> None:
-        from fx_audit_mcp.felt.evaluator import _sanitize_relpath
-
         staged = {"assets/user.js"}
         assert _sanitize_relpath("assets/user.js") in staged
 
@@ -1236,8 +1231,6 @@ class TestUrlForEncodesTheStagedName:
     """
 
     def _url(self, name: str) -> str:
-        from fx_audit_mcp.felt.evaluator import _TestcaseServer
-
         return _TestcaseServer.url_for(SimpleNamespace(port=8080), name)
 
     def test_a_hash_is_encoded_rather_than_becoming_a_fragment(self) -> None:
