@@ -32,6 +32,7 @@ from fx_audit_mcp.felt.evaluator import (
     _free_port,
     _managed_profile_port_file,
     _reject_blocked_prefs,
+    _reject_reserved_prefs,
     _report_settled,
     _require_enterprise_build,
     _settle_report,
@@ -709,6 +710,27 @@ class TestSettleReport:
 
         assert _wait_for_crash(tmp_path, _Proc(), timeout=5) is False
         settle.assert_called_once_with(tmp_path)
+
+
+class TestReservedPrefs:
+    """`marionette.port` is how the harness reaches the Felt UI it launched.
+
+    Caller prefs are appended to the profile's user.js after the harness's
+    own line, so a caller-supplied port wins: Firefox listens where the
+    caller said and the connect() to the chosen port times out, reported as
+    a session that could not be established.
+    """
+
+    def test_nothing_supplied_is_fine(self) -> None:
+        _reject_reserved_prefs(None)
+        _reject_reserved_prefs({})
+
+    def test_an_ordinary_pref_is_accepted(self) -> None:
+        _reject_reserved_prefs({"fuzzing.enabled": True})
+
+    def test_the_marionette_port_is_refused_and_named(self) -> None:
+        with pytest.raises(ValueError, match=r"marionette\.port"):
+            _reject_reserved_prefs({"marionette.port": 2829})
 
 
 class TestChildResponsive:

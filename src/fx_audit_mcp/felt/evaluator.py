@@ -483,6 +483,32 @@ def _reject_blocked_prefs(prefs: dict[str, str | int | bool] | None) -> None:
         raise ValueError(f"Blocked prefs detected: {', '.join(matched)}")
 
 
+# Prefs the harness sets for itself, which a caller must not take over.
+# marionette.port is the only one today: the Felt UI's own user.js appends
+# the caller's prefs after it, so a caller-supplied value wins, Firefox
+# listens where the caller said, and the connect() to the port this tool
+# chose times out -- a run that fails for a reason nothing reports.
+_RESERVED_PREFS = frozenset({"marionette.port"})
+
+
+def _reject_reserved_prefs(prefs: dict[str, str | int | bool] | None) -> None:
+    """Refuse caller prefs the harness needs to own.
+
+    Args:
+        prefs: Caller-supplied prefs.
+
+    Raises:
+        ValueError: A reserved pref is present.
+    """
+    matched = sorted(set(prefs or {}) & _RESERVED_PREFS)
+    if matched:
+        raise ValueError(
+            f"Reserved prefs detected: {', '.join(matched)}. "
+            "The harness sets these to reach the browser it launched; "
+            "overriding one makes the session unreachable."
+        )
+
+
 def _free_port(start: int = _FELT_UI_PORT_BASE) -> int:
     """A port nothing is listening on, so two runs cannot collide."""
     import socket  # pylint: disable=import-outside-toplevel
@@ -609,7 +635,8 @@ async def felt_browser_evaluator(  # pragma: no cover
         prefs: Preferences for the *spawned* browser, delivered through the
             console's config response. Added to the entries the fork already
             sends, never replacing them -- `marionette.port` is how this tool
-            attaches to the spawned browser at all. Checked against the
+            attaches to the spawned browser at all, and is refused with
+            ValueError if a caller supplies it. Checked against the
             `FIREFOX_PREF_BLOCKLIST` file exactly as `browser_evaluator`
             checks its prefs.js; a match raises ValueError before anything
             launches, and the caller cannot disable the guard.
@@ -713,13 +740,15 @@ async def felt_browser_evaluator(  # pragma: no cover
     Raises:
         FileNotFoundError: The binary does not exist.
         RuntimeError: The session could not be established.
-        ValueError: `prefs` names a pref on the FIREFOX_PREF_BLOCKLIST file,
-            or an `asan_options` entry is not allowed or malformed.
+        ValueError: `prefs` names a pref on the FIREFOX_PREF_BLOCKLIST file
+            or one the harness reserves, or an `asan_options` entry is not
+            allowed or malformed.
     """
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
     _require_enterprise_build(firefox_binary)
     _reject_blocked_prefs(prefs)
+    _reject_reserved_prefs(prefs)
 
     felt_port = _free_port()
     work = Path(tempfile.mkdtemp(prefix="fxe-felt-eval-"))
