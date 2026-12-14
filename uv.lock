@@ -156,18 +156,6 @@ wheels = [
 ]
 
 [[package]]
-name = "bugsy"
-version = "0.12.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/e5/d0/610e2f68f515238f98f920d9fe0a9b4bbc56436e6cfc64c5b64dc20b1459/bugsy-0.12.0.tar.gz", hash = "sha256:2d49af1cb4a2841e3d677ac535b054c51f457a5d124ad106c43a8fc3847fb26e", size = 17841, upload-time = "2020-07-13T18:47:24.272Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/e6/a99aa6ab1ae7842011ca6d50d159a5e5a500717d13fc2ae42f39131741e3/bugsy-0.12.0-py2.py3-none-any.whl", hash = "sha256:b5df82ff0e708cca73a517bfa80494a43b1b97267d5778a5cba62f7a9d04e9da", size = 27223, upload-time = "2020-07-13T18:47:23.232Z" },
-]
-
-[[package]]
 name = "cachetools"
 version = "7.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -706,15 +694,15 @@ server = [
 
 [[package]]
 name = "ffpuppet"
-version = "1.1.0"
+version = "1.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "psutil" },
     { name = "xvfbwrapper", marker = "sys_platform == 'linux'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/75/31/19ad540e6854f5a3ed4ef297fecf37cdb43f53b5d7d66ea43c96b87ce542/ffpuppet-1.1.0.tar.gz", hash = "sha256:1359237b8f136bc234848789b2bfe4f09580f232181a50213c7550037278ac79", size = 90033, upload-time = "2026-07-29T20:43:28.257Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d6/39/53b7edd37f1ea99bc423fba5e2a4edf2c3a631e7ac0e3fe1d3bdbae61ddc/ffpuppet-1.1.1.tar.gz", hash = "sha256:ed5ad3e95c37d7d0d71fab8dc5b8591d08f05d46172a212c5595dafb9d66da8c", size = 90308, upload-time = "2026-12-07T16:45:49.275Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e4/1e/3ff3454ffaec010cbe915d92894b68ac2fe2437ef0e6ff326a5116bc604b/ffpuppet-1.1.0-py3-none-any.whl", hash = "sha256:75dfb39532d8bb483507e1aedcbce0849259fb12972366f6aaf8229899784508", size = 102716, upload-time = "2026-07-29T20:43:26.757Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/7a/520d156d22dd639a9b2cbee3ab3750f7a75f81cf9a976ed460a0f5b79787/ffpuppet-1.1.1-py3-none-any.whl", hash = "sha256:c146cd913f76c2d743588b5679d4bff8e91b40125eccafa482397497356bf79f", size = 102847, upload-time = "2026-12-07T16:45:47.734Z" },
 ]
 
 [[package]]
@@ -758,6 +746,7 @@ version = "4.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
+    { name = "ffpuppet" },
     { name = "fuzzmanager" },
     { name = "grizzly-framework" },
     { name = "prefpicker" },
@@ -781,8 +770,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastmcp", specifier = ">=3.0.0" },
+    { name = "ffpuppet", specifier = ">=1.1.0" },
     { name = "fuzzmanager", specifier = ">=0.9.1" },
-    { name = "grizzly-framework", specifier = ">=1.3.0" },
+    { name = "grizzly-framework", specifier = ">=1.5.2" },
     { name = "prefpicker", specifier = ">=2.25.0" },
     { name = "pydantic", specifier = ">=2.7" },
 ]
@@ -803,7 +793,7 @@ dev = [
 
 [[package]]
 name = "fxpoppet"
-version = "0.4.1"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ffpuppet" },
@@ -811,9 +801,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "xvfbwrapper" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/f4/eb56d0dbfd68ae70ec6a088589c998d49bfba2d5917c836a33f1d448d576/fxpoppet-0.4.1.tar.gz", hash = "sha256:edb3565f89f65385683661c45cc0b61ae33364406cb9bd52e71ae6d80884ae76", size = 44912, upload-time = "2025-11-19T21:58:40.973Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/fb/776f00cbe292e0b7ee1ea85650d7533cb1debe692364b513e80833c56f01/fxpoppet-1.1.0.tar.gz", hash = "sha256:6bc36d9efbd59f266a842b2ae7bc1b3e4443e7d52ff927402c16a72a73244e00", size = 50280, upload-time = "2026-12-08T19:16:57.817Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/70/037e1fed8c40b185c8769e137c3be2ab3c19766471462514cd09d0eb022e/fxpoppet-0.4.1-py3-none-any.whl", hash = "sha256:f8d75e5a3b128aa7e78f6a93c2c60443f163694607027809c1acb279c754aaef", size = 49288, upload-time = "2025-11-19T21:58:39.789Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/ae/1241ed8af7da612dbdec1f9d00b85a2be1b828d22787f5b3274aab8d014a/fxpoppet-1.1.0-py3-none-any.whl", hash = "sha256:f40a58bdb0d3dea829802656285b2f469a2324bf4bd2c384cf8d8e5bd699bce9", size = 54894, upload-time = "2026-12-08T19:16:56.476Z" },
 ]
 
 [[package]]
@@ -851,12 +841,11 @@ wheels = [
 
 [[package]]
 name = "grizzly-framework"
-version = "1.3.0"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aioquic" },
     { name = "beautifulsoup4" },
-    { name = "bugsy" },
     { name = "cryptography" },
     { name = "cssbeautifier" },
     { name = "fasteners" },
@@ -865,13 +854,13 @@ dependencies = [
     { name = "fxpoppet" },
     { name = "jsbeautifier" },
     { name = "lithium-reducer" },
+    { name = "mozsec-bugsy" },
     { name = "prefpicker" },
     { name = "psutil" },
-    { name = "six" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/0f/6beb12833e4f472d81bf1e3f3b103e21e1e52da70e03e0192ec7df6527be/grizzly_framework-1.3.0.tar.gz", hash = "sha256:730383ed3627f6159c806cd66685c818160e45561763eab4cd886187b5f80d23", size = 236568, upload-time = "2026-08-20T15:29:18.591Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/39/98/c88ec1aad1e035ac40de1cdefd0ea2cf0f052252dc0f40b4fc16d319d5ae/grizzly_framework-1.5.2.tar.gz", hash = "sha256:2063027073aee4c86ca6ff2932a28993425e6fd43713361ac44faa18d20e5f83", size = 244403, upload-time = "2026-12-10T20:10:51.747Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6d/50/e19d31252b306ec497f72ff57b3962ed121f37d3ee06f48462fb6caf5db7/grizzly_framework-1.3.0-py3-none-any.whl", hash = "sha256:8061afd34262d017a3328ddbd4be9a2de18ad0228baa41ef0a237d8ecee0f2fe", size = 302879, upload-time = "2026-08-20T15:29:16.85Z" },
+    { url = "https://files.pythonhosted.org/packages/09/66/4da9aa41d44895261648987bcabec6b2e14bd0d6c4346aa095678f60e158/grizzly_framework-1.5.2-py3-none-any.whl", hash = "sha256:b376a8684fcdc750af54da0ff017e406107574fb4f8b39f4979b2cf6cbc76d14", size = 312294, upload-time = "2026-12-10T20:10:49.936Z" },
 ]
 
 [[package]]
@@ -1309,6 +1298,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/a2/f7/139d22fef48ac78127d18e01d80cf1be40236ae489769d17f35c3d425293/more_itertools-11.0.2.tar.gz", hash = "sha256:392a9e1e362cbc106a2457d37cabf9b36e5e12efd4ebff1654630e76597df804", size = 144659, upload-time = "2026-04-09T15:01:33.297Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/98/6af411189d9413534c3eb691182bff1f5c6d44ed2f93f2edfe52a1bbceb8/more_itertools-11.0.2-py3-none-any.whl", hash = "sha256:6e35b35f818b01f691643c6c611bc0902f2e92b46c18fffa77ae1e7c46e912e4", size = 71939, upload-time = "2026-04-09T15:01:32.21Z" },
+]
+
+[[package]]
+name = "mozsec-bugsy"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6b/be/3e64778cdb65336c201a1ccb3306ecdef8d4c64213a33531335ba6e17e67/mozsec_bugsy-1.0.0.tar.gz", hash = "sha256:07e35f09d5735f8d1fbba26f814a7c547b7e0b0bb89b354610f2325a30b96b99", size = 20991, upload-time = "2026-10-15T16:54:33.146Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/1d/d0c4a4349c7b6ee7b76614d8a8e0b4dfa66ea9fbe1beb0f9c946b66d2d00/mozsec_bugsy-1.0.0-py2.py3-none-any.whl", hash = "sha256:0c82b60d014f4cb1834c7a2b2f8863ea18ca31ff5a56a51b4665e7d0277d9e4a", size = 15038, upload-time = "2026-10-15T16:54:31.915Z" },
 ]
 
 [[package]]

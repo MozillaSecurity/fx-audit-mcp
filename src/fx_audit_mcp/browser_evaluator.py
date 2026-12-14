@@ -19,12 +19,13 @@ from grizzly.target.firefox_target import FirefoxTarget
 from prefpicker import PrefPicker
 from sapphire import Sapphire
 
+from .crash_logs import _categorize_logs, _crashed_process_fields
 from .logs import LOG_DIR_PREFIX
-from .models import BrowserCrashInfo, CrashLogPaths
+from .models import BrowserCrashInfo
 from .sanitizer_options import asan_options_env, ubsan_options_env
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Mapping
 
     from grizzly.common.report import Report
 
@@ -38,18 +39,6 @@ PREF_BLOCKLIST_ENV = "FIREFOX_PREF_BLOCKLIST"
 # grizzly's own, what FirefoxTarget.handle_hang tests against.
 _IDLE_THRESHOLD = 15
 
-_ASAN_PID_RE = re.compile(r"==(\d+)==ERROR:")
-_CHILD_LAUNCH_RE = re.compile(
-    r"\+\+PROCESS \[pid = (\d+)\] \[childID = \d+\] \[type = (.*)\]"
-)
-_PTYPE_TO_FIELD_MAP: dict[str, str] = {
-    "tab": "crashed_content",
-    "gpu": "crashed_gpu",
-    "rdd": "crashed_rdd",
-    "gmplugin": "crashed_gmp",
-    "socket": "crashed_socket",
-    "utility": "crashed_utility",
-}
 
 # Suppress grizzly's verbose logging (but allow CRITICAL and ERROR)
 getLogger("grizzly").setLevel(ERROR)
@@ -96,121 +85,6 @@ class _FxAuditFirefoxTarget(FirefoxTarget):
         # Capture parent PID immediately after launch
         if hasattr(self, "_puppet"):
             self.parent_pid = self._puppet.get_pid()
-
-
-def _scan_lines(log_paths: list[str]) -> Iterator[str]:
-    """Yield every line of each file in *log_paths*, in path order.
-
-    Logs are untruncated and can be arbitrarily large, so they are streamed a
-    line at a time and never held in memory whole. Scanning at line granularity
-    loses nothing: both patterns matched against these lines
-    (``==<pid>==ERROR:`` and the ``++PROCESS`` launch record) are emitted on a
-    single line, so no match can straddle a line boundary.
-
-    Args:
-        log_paths: Paths of the log files to read, in the order to read them.
-
-    Yields:
-        Each line of each file, decoded as UTF-8 with replacement for invalid
-        sequences.
-    """
-    for path in log_paths:
-        with Path(path).open(encoding="utf-8", errors="replace") as log_file:
-            yield from log_file
-
-
-def _extract_crash_pids(log_paths: list[str]) -> list[int]:
-    """Extract the PIDs of all crashing processes from ASAN output.
-
-    Args:
-        log_paths: Paths of the crashdata logs holding the ASAN output.
-
-    Returns:
-        PIDs of the crashing processes, in report order. Empty if no ASAN PID
-        marker is present.
-    """
-    return [
-        int(match.group(1))
-        for line in _scan_lines(log_paths)
-        for match in _ASAN_PID_RE.finditer(line)
-    ]
-
-
-def _extract_child_ptypes(log_paths: list[str]) -> dict[int, str]:
-    """Map each launched child PID to its GeckoProcessType.
-
-    Reads the ChildProcessLifecycle log the parent writes to stderr (enabled
-    via the MOZ_LOG modules set by browser_evaluator). A PID that carries no
-    launch record is absent from the mapping - the parent is never launched as
-    a child, and a record is missing when the parent died before flushing it.
-
-    Args:
-        log_paths: Paths of the stderr logs captured during the run.
-
-    Returns:
-        Mapping of child PID to process type (e.g. "tab", "gpu"). A PID can be
-        reused, so the last launch wins.
-    """
-    return {
-        int(match.group(1)): match.group(2)
-        for line in _scan_lines(log_paths)
-        for match in _CHILD_LAUNCH_RE.finditer(line)
-    }
-
-
-def _crashed_process_fields(
-    log_paths: CrashLogPaths, parent_pid: int | None
-) -> dict[str, bool | None]:
-    """Determine which process a crash occurred in.
-
-    Args:
-        log_paths: Log files captured for the crash. The ASAN PIDs are read
-            from the crashdata logs and resolved against the
-            ChildProcessLifecycle records in the stderr logs.
-        parent_pid: PID of the Firefox parent process, or None if unknown.
-
-    Returns:
-        The BrowserCrashInfo process flags. Multiple processes can crash in a
-        single run, so more than one flag can be True. A parent-only crash
-        reports every child process flag as False. Child flags are only False
-        once every crashing PID has been attributed: any PID that is neither
-        the parent nor carries a launch record in stderr leaves the
-        unidentified child flags None, so an unresolved crash is not reported
-        as having happened in none of these processes. When crashdata carries
-        no ASAN PID marker at all, every flag is None.
-    """
-    crash_pids = _extract_crash_pids(log_paths.crashdata)
-    if not crash_pids:
-        return dict.fromkeys(("crashed_parent", *_PTYPE_TO_FIELD_MAP.values()), None)
-
-    pfields: dict[str, bool | None] = dict.fromkeys(
-        ("crashed_parent", *_PTYPE_TO_FIELD_MAP.values()), False
-    )
-    if parent_pid is None:
-        pfields["crashed_parent"] = None
-
-    child_ptypes = _extract_child_ptypes(log_paths.stderr)
-    for crash_pid in crash_pids:
-        if crash_pid == parent_pid:
-            pfields["crashed_parent"] = True
-            continue
-
-        crash_ptype = child_ptypes.get(crash_pid)
-        if pfield_name := _PTYPE_TO_FIELD_MAP.get(crash_ptype or ""):
-            pfields[pfield_name] = True
-            continue
-
-        # Resolved type without a flag of its own (e.g. "vr", "forkserver"):
-        # not reportable, but it still rules the tracked types out.
-        if crash_ptype:
-            continue
-
-        # Unattributable PID: keep what was positively identified, but reset
-        # the other child flags to None rather than ruling them out.
-        for pfield_name in _PTYPE_TO_FIELD_MAP.values():
-            pfields[pfield_name] = pfields[pfield_name] or None
-
-    return pfields
 
 
 def _load_ignored_signatures() -> list[CrashSignature]:
@@ -280,6 +154,67 @@ def _load_pref_blocklist() -> list[str]:
     ]
 
 
+def _check_felt_launch(firefox_binary: Path) -> None:
+    """Refuse a Firefox Enterprise build that would come up as the Felt UI.
+
+    A bare launch of an ``--enable-enterprise`` build starts the Felt sign-in UI
+    rather than a browser. The process starts and opens a window, so the launch
+    itself looks healthy; what never happens is the testcase being fetched. The
+    result is a run that burns its launch timeout and reports no crash, which is
+    indistinguishable in the output from a testcase that genuinely did not
+    reproduce -- a false clean result, and the one failure mode an audit cannot
+    afford to absorb silently.
+
+    ``MOZ_BYPASS_FELT`` makes the browser UI come up directly, and is accepted
+    here as an override. It is **not** the general remedy: the bypass does not
+    merely skip the sign-in screen, it produces a browser the fork's own surface
+    is missing from. `ActorManagerParent.sys.mjs` registers the Felt actors
+    under ``Services.felt?.isFeltUI()``, which the bypass makes false, so those
+    actors are never registered at all; console-delivered policy, SSO tokens,
+    the SQLite data-encryption keys and the Felt IPC channel are likewise
+    absent. A clean result from a bypassed browser is evidence only for code
+    with no session dependency -- fork-modified shared code. For anything that
+    needs a session, the browser has to be the one a real Felt sign-in spawns.
+
+    The bypass is honoured only on a ``default``-update-channel build, which is
+    what the enterprise mozconfigs produce, so it is inert on anything
+    shippable.
+
+    Args:
+        firefox_binary: The binary about to be launched.
+
+    Raises:
+        RuntimeError: The binary is an enterprise build and no Felt bypass is
+            in the environment.
+    """
+    if os.environ.get("MOZ_BYPASS_FELT"):
+        return
+    app_ini = firefox_binary.parent / "application.ini"
+    try:
+        ini = app_ini.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        # No application.ini next to the binary: not a packaged build we can
+        # identify, so say nothing rather than guess.
+        return
+    if not re.search(r"^Name=FirefoxEnterprise\s*$", ini, re.MULTILINE):
+        return
+    raise RuntimeError(
+        f"{firefox_binary} is a Firefox Enterprise build, which launches the "
+        "Felt sign-in UI instead of a browser. The testcase would never be "
+        "fetched and the run would report no crash regardless of what the "
+        "testcase does.\n"
+        "Run the testcase in the browser a real Felt sign-in spawns: stand up a "
+        "mock console, point MOZ_ENTERPRISE_CONSOLE_URL at it, complete the "
+        "sign-in, and drive the child browser.\n"
+        "MOZ_BYPASS_FELT=1 overrides this check, but it is only valid for "
+        "fork-modified shared code. It makes Services.felt.isFeltUI() false, so "
+        "ActorManagerParent never registers the Felt actors, and there is no "
+        "console policy, no SSO token, no SQLite DEK and no Felt IPC channel. "
+        "On a target that depends on any of those, a bypassed browser does not "
+        "run the code under test and a clean result means nothing."
+    )
+
+
 def _build_testcase(file_paths: dict[str, Path], entry_point: str) -> TestCase:
     """Build a grizzly TestCase from files on disk.
 
@@ -316,30 +251,6 @@ def _build_testcase(file_paths: dict[str, Path], entry_point: str) -> TestCase:
         testcase.cleanup()
         raise
     return testcase
-
-
-def _categorize_logs(log_dir: Path) -> CrashLogPaths:
-    """Categorize the log_*.txt files in *log_dir* into stderr/stdout/crashdata.
-
-    Args:
-        log_dir: Directory containing log_*.txt files emitted by grizzly.
-
-    Returns:
-        CrashLogPaths holding the absolute path of every matched file, sorted
-        within each category. Categories with no matching file are empty.
-    """
-    paths: dict[str, list[str]] = {"stderr": [], "stdout": [], "crashdata": []}
-
-    for path in sorted(log_dir.glob("log_*.txt")):
-        log_name = path.name.lower()
-        if "stderr" in log_name:
-            paths["stderr"].append(str(path))
-        elif "stdout" in log_name:
-            paths["stdout"].append(str(path))
-        else:
-            paths["crashdata"].append(str(path))
-
-    return CrashLogPaths(**paths)
 
 
 async def package_testcase(
@@ -523,6 +434,7 @@ async def browser_evaluator(  # pragma: no cover
     """
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
+    _check_felt_launch(firefox_binary)
 
     # Refuse a bad request before anything is allocated: the testcase copy and
     # the target are only cleaned up once the run below has started. The
