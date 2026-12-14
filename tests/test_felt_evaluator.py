@@ -9,6 +9,9 @@ import inspect
 import json
 import signal
 import socket
+import subprocess
+import sys
+import time
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +32,9 @@ from fx_audit_mcp.felt.evaluator import (
     _free_port,
     _managed_profile_port_file,
     _reject_blocked_prefs,
+    _report_settled,
     _require_enterprise_build,
+    _settle_report,
     _stage,
     _submit_idp_form,
     _terminate_tree,
@@ -597,6 +602,113 @@ class TestWaitForCrash:
 
     def test_the_deadline_expires(self, tmp_path: Path) -> None:
         assert _wait_for_crash(tmp_path, self._Proc([None] * 50), timeout=0) is True
+
+
+class TestSettleReport:
+    """A report file exists from the first byte, not the last.
+
+    `_wait_for_crash` returned the moment the file appeared and the caller
+    went straight on to close the session and signal the tree, so a report
+    the sanitizer was still writing could be cut off mid-stack -- and a
+    truncated report still parses, so it is read as the crash.
+    """
+
+    # Opens the report, writes a prefix, waits for a go-file, writes the
+    # rest, closes. Stands in for the sanitizer still holding its log_path.
+    WRITER = (
+        "import pathlib, sys, time\n"
+        "report = pathlib.Path(sys.argv[1])\n"
+        "go = pathlib.Path(sys.argv[2])\n"
+        "fh = report.open('w')\n"
+        "fh.write('==1==ERROR: AddressSanitizer: SEGV\\n')\n"
+        "fh.flush()\n"
+        "pathlib.Path(sys.argv[3]).write_text('1')\n"
+        "while not go.is_file():\n"
+        "    time.sleep(0.05)\n"
+        "fh.write('SUMMARY: AddressSanitizer: SEGV\\n')\n"
+        "fh.close()\n"
+    )
+
+    def test_no_report_is_not_waited_for(self, tmp_path: Path) -> None:
+        """The ordinary clean run must not pay for this."""
+        started = time.time()
+        assert _settle_report(tmp_path, timeout=30) is True
+        assert time.time() - started < 1
+
+    def test_a_closed_report_returns_at_once(self, tmp_path: Path) -> None:
+        (tmp_path / "log_ffp_asan.1").write_text("==1==ERROR: AddressSanitizer\n")
+        started = time.time()
+        assert _settle_report(tmp_path, timeout=30) is True
+        assert time.time() - started < 1
+
+    def test_an_open_report_is_waited_for(self, tmp_path: Path) -> None:
+        """The whole point: do not return while the writer still holds it."""
+        report = tmp_path / "log_ffp_asan.2"
+        go = tmp_path / "go"
+        ready = tmp_path / "ready"
+        writer = tmp_path / "writer.py"
+        writer.write_text(self.WRITER)
+        proc = subprocess.Popen(  # pylint: disable=consider-using-with
+            [sys.executable, str(writer), str(report), str(go), str(ready)]
+        )
+        try:
+            deadline = time.time() + 10
+            while not ready.is_file() and time.time() < deadline:
+                time.sleep(0.05)
+            assert ready.is_file(), "writer never started"
+            # Held open: the wait must expire rather than report success.
+            assert _settle_report(tmp_path, timeout=1) is False
+            assert "SUMMARY" not in report.read_text()
+
+            go.write_text("1")
+            # Released: the wait ends, and the report is whole.
+            assert _settle_report(tmp_path, timeout=10) is True
+            assert "SUMMARY" in report.read_text()
+        finally:
+            go.write_text("1")
+            proc.wait(timeout=10)
+
+    def test_an_expired_wait_is_reported_to_the_caller(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """A wait that hit its bound has to be recordable, not swallowed."""
+        mocker.patch("fx_audit_mcp.felt.evaluator._settle_report", return_value=False)
+        (tmp_path / "log_ffp_asan.4").write_text("==4==ERROR: AddressSanitizer\n")
+        seen: list[bool] = []
+
+        class _Proc:
+            def poll(self) -> int | None:
+                return None
+
+        assert _wait_for_crash(
+            tmp_path, _Proc(), timeout=5, on_settled=seen.append
+        ) is (False)
+        assert seen == [False]
+
+    def test_the_record_distinguishes_no_report_from_a_good_wait(
+        self, tmp_path: Path
+    ) -> None:
+        """None is "nothing to wait for", not "the wait went fine"."""
+        assert _report_settled(tmp_path, []) is None
+        (tmp_path / "log_ffp_asan.5").write_text("==5==ERROR: AddressSanitizer\n")
+        assert _report_settled(tmp_path, [True, True]) is True
+        assert _report_settled(tmp_path, [True, False]) is False
+
+    def test_wait_for_crash_does_not_return_on_a_half_written_report(
+        self, tmp_path: Path, mocker: MockerFixture
+    ) -> None:
+        """The caller tears the browser down on this return, so it must wait."""
+        settle = mocker.patch(
+            "fx_audit_mcp.felt.evaluator._settle_report", return_value=True
+        )
+        (tmp_path / "log_ffp_asan.3").write_text("==3==ERROR: AddressSanitizer\n")
+
+        class _Proc:
+            def poll(self) -> int | None:
+                return None
+
+        assert _wait_for_crash(tmp_path, _Proc(), timeout=5) is False
+        settle.assert_called_once_with(tmp_path)
 
 
 class TestChildResponsive:

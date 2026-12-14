@@ -45,7 +45,7 @@ from contextlib import suppress
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote, unquote
 
 from ffpuppet.helpers import SANDBOX_ENV_VARS
@@ -55,6 +55,9 @@ from ..models import BrowserCrashInfo
 from ..sanitizer_options import asan_options_env
 from .console import FeltConsole
 from .marionette import Marionette
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The Felt UI needs its own Marionette port, and the spawned browser gets one
 # from the console's extra_prefs (marionette.port = 0). 2828 is the default and
@@ -811,6 +814,9 @@ async def felt_browser_evaluator(  # pragma: no cover
     remote_type: object = None
     timed_out = False
     startup_error: Exception | None = None
+    # Every wait for the report writer, so a wait that expired is recorded
+    # rather than silently producing a report that may be cut short.
+    settled: list[bool] = []
     try:
         endpoints = console.start()
         asan_base = f"log_path={log_dir / 'log_ffp_asan'}:detect_leaks=0"
@@ -976,7 +982,7 @@ async def felt_browser_evaluator(  # pragma: no cover
                 if isinstance(probed, dict) and probed.get("ok"):
                     remote_type = probed.get("remoteType")
 
-            window_expired = _wait_for_crash(log_dir, proc, timeout)
+            window_expired = _wait_for_crash(log_dir, proc, timeout, settled.append)
             # `timed_out` means a hang in browser_evaluator's vocabulary, and a
             # testcase that simply ran its window without crashing is not one.
             # Reporting True for every non-crashing run told two audits they
@@ -996,6 +1002,10 @@ async def felt_browser_evaluator(  # pragma: no cover
         # logs have been read, if they turn out to hold nothing.
         startup_error = exc
     finally:
+        # Again here: a crash before Marionette connected skips the wait
+        # above entirely, and this is the last point before whatever is
+        # writing the report gets signalled.
+        settled.append(_settle_report(log_dir))
         if proc is not None and proc.poll() is None:
             _terminate_tree(proc)
         console.stop()
@@ -1024,6 +1034,7 @@ async def felt_browser_evaluator(  # pragma: no cover
         f"account_overrides: {sorted((account or {}).items())}\n"
         f"enable_sandbox: {enable_sandbox}\n"
         f"attacker_process: {attacker_process}\n"
+        f"report_settled: {_report_settled(log_dir, settled)}\n"
         "note: remote_type is the remoteType of the browser the testcase was\n"
         "      opened in -- the spawned browser's selectedBrowser, or the\n"
         "      Felt UI's #portal-browser under attacker_process=felt_ui\n"
@@ -1031,8 +1042,11 @@ async def felt_browser_evaluator(  # pragma: no cover
         "      in that position). A web content\n"
         "      process reads as web or webIsolated=<site>; `file` would mean\n"
         "      the testcase was not served over HTTP and the security context\n"
-        "      is wrong. testcase_fetched comes from the server's own request\n"
-        "      log, so it says whether the document was served, not whether\n"
+        "      is wrong. report_settled is False when a wait for the\n"
+        "      sanitizer to finish writing hit its bound, so that report may\n"
+        "      be cut short; None means there was none to wait for.\n"
+        "      testcase_fetched comes from the server's own request log, so\n"
+        "      it says whether the document was served, not whether\n"
         "      script in it ran. dlp_wasm_served is the path the console\n"
         "      resolved and served, not the argument it was given: a\n"
         "      relative one names a different file depending on whose\n"
@@ -1173,8 +1187,71 @@ def _testcase_was_fetched(requests_log: Path, entry_point: str) -> bool:
     return False
 
 
-def _wait_for_crash(log_dir: Path, proc: subprocess.Popen[bytes], timeout: int) -> bool:
+# How long to let the sanitizer finish writing its report once the file has
+# appeared. FFpuppet gives the report writer 30s after the browser has had
+# its own chance to exit; the file appearing is the start of the write, not
+# the end of it.
+_REPORT_CLOSE_TIMEOUT_S = 30.0
+
+
+def _settle_report(log_dir: Path, timeout: float = _REPORT_CLOSE_TIMEOUT_S) -> bool:
+    """Wait until nothing holds a report file open.
+
+    The report file is created when the sanitizer starts writing, so finding
+    it says a crash happened, not that its stack is on disk. Tearing the
+    browser down at that moment truncates the report -- and a truncated
+    report is worse than a missed one, because it still parses.
+
+    Args:
+        log_dir: Directory the sanitizer was pointed at.
+        timeout: Seconds to wait before giving up and tearing down anyway.
+
+    Returns:
+        True if every report file was closed in time. False means the wait
+        expired and whatever is read next may be partial.
+    """
+    # Imported here rather than at module scope: ffpuppet arrives with
+    # grizzly, which this module keeps off its import path.
+    from ffpuppet.helpers import wait_on_files  # pylint: disable=C0415
+
+    reports = sorted(log_dir.glob("log_ffp_asan*"))
+    if not reports:
+        return True
+    return wait_on_files(reports, poll_rate=0.25, timeout=timeout)
+
+
+def _report_settled(log_dir: Path, settled: list[bool]) -> bool | None:
+    """Whether every wait for the report writer finished in time.
+
+    Returns:
+        None when the run produced no report, so there was nothing to wait
+        for. Otherwise True if every wait completed, False if any hit its
+        bound -- in which case the report on disk may be partial.
+    """
+    if not any(log_dir.glob("log_ffp_asan*")):
+        return None
+    return all(settled)
+
+
+def _wait_for_crash(
+    log_dir: Path,
+    proc: subprocess.Popen[bytes],
+    timeout: int,
+    on_settled: Callable[[bool], None] = lambda _: None,
+) -> bool:
     """Poll for a sanitizer report until the timeout.
+
+    Returns once a report exists and its writer has let go of it, so the
+    caller can shut the browser down without cutting the report short.
+
+    Args:
+        log_dir: Directory the sanitizer was pointed at.
+        proc: The Felt UI process, watched so an early exit ends the wait.
+        timeout: Seconds to let the testcase run.
+        on_settled: Called with the result of the wait for the report to be
+            closed, so the caller can record a wait that expired. Not a
+            return value because that one already means `timed_out`, and an
+            expired settle is not a timeout.
 
     Returns:
         True if the time limit expired without one, which is the `timed_out`
@@ -1183,9 +1260,13 @@ def _wait_for_crash(log_dir: Path, proc: subprocess.Popen[bytes], timeout: int) 
     deadline = time.time() + timeout
     while time.time() < deadline:
         if any(log_dir.glob("log_ffp_asan*")):
+            on_settled(_settle_report(log_dir))
             return False
         if proc.poll() is not None:
             # The Felt UI exited; a report may have been written on the way out.
-            return not any(log_dir.glob("log_ffp_asan*"))
+            if not any(log_dir.glob("log_ffp_asan*")):
+                return True
+            on_settled(_settle_report(log_dir))
+            return False
         time.sleep(0.5)
     return True
