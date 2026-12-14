@@ -22,11 +22,13 @@ Deliberately not built on grizzly/ffpuppet. Those own the launch and the profile
 of the process they start, which here is the Felt UI -- the wrong process. Their
 prefs would land on the wrong profile and their liveness check would watch the
 wrong tree. What is kept is everything that travels by environment inheritance,
-because the Felt UI's environment is the spawned browser's: `ASAN_OPTIONS=
-log_path` means reports from the spawned browser and its content processes land
-where this can find them, and `ffpuppet.helpers.SANDBOX_ENV_VARS` gives
-`enable_sandbox` the same meaning here as under `browser_evaluator`. Their
-parsers then turn the logs into the same result model.
+because the Felt UI's environment is the spawned browser's:
+`ffpuppet.helpers._configure_sanitizers` builds the same `*SAN_OPTIONS` the
+FFpuppet-launched browser gets, so reports land where this can find them and a
+crash class is detected here exactly when it is detected there, and
+`ffpuppet.helpers.SANDBOX_ENV_VARS` gives `enable_sandbox` the same meaning
+here as under `browser_evaluator`. Their parsers then turn the logs into the
+same result model.
 """
 
 from __future__ import annotations
@@ -48,11 +50,18 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote, unquote
 
-from ffpuppet.helpers import SANDBOX_ENV_VARS
+# _configure_sanitizers is private to ffpuppet, and used anyway: it is a pure
+# env-dict transform with no FFpuppet state, and it is the only place the
+# sanitizer configuration a Firefox crash run needs exists in one piece.
+# Copying its flag list here instead would drift from the one browser_evaluator
+# runs under, which is the whole point of calling it. Its public wrapper
+# `prepare_environment` is not usable: it also sets the browser env presets and
+# the sandbox variables this module manages itself through `enable_sandbox`.
+from ffpuppet.helpers import SANDBOX_ENV_VARS, _configure_sanitizers
 
 from ..crash_logs import _categorize_logs, _crashed_process_fields
 from ..models import BrowserCrashInfo
-from ..sanitizer_options import asan_options_env
+from ..sanitizer_options import asan_options_env, ubsan_options_env
 from .console import FeltConsole
 from .marionette import Marionette
 
@@ -592,6 +601,7 @@ async def felt_browser_evaluator(  # pragma: no cover
     enable_sandbox: bool = False,
     attacker_process: Literal["spawned", "felt_ui"] = "spawned",
     asan_options: dict[str, str | int | bool] | None = None,
+    ubsan_options: dict[str, str | int | bool] | None = None,
 ) -> BrowserCrashInfo:
     """Run a testcase in the browser a real Felt sign-in spawns.
 
@@ -729,6 +739,8 @@ async def felt_browser_evaluator(  # pragma: no cover
             They reach the testcase by the same inheritance the crash reports
             use: these are set on the Felt UI, and the browser it spawns
             inherits them.
+        ubsan_options: Optional UndefinedBehaviorSanitizer runtime options,
+            the same way and with the same allowlist as `browser_evaluator`'s.
 
     Returns:
         The same `BrowserCrashInfo` shape `browser_evaluator` returns, so a
@@ -741,19 +753,24 @@ async def felt_browser_evaluator(  # pragma: no cover
         FileNotFoundError: The binary does not exist.
         RuntimeError: The session could not be established.
         ValueError: `prefs` names a pref on the FIREFOX_PREF_BLOCKLIST file
-            or one the harness reserves, or an `asan_options` entry is not
-            allowed or malformed.
+            or one the harness reserves, or an `asan_options` or
+            `ubsan_options` entry is not allowed or malformed.
     """
     if not firefox_binary.exists():
         raise FileNotFoundError(f"Firefox binary not found at {firefox_binary}")
     _require_enterprise_build(firefox_binary)
     _reject_blocked_prefs(prefs)
     _reject_reserved_prefs(prefs)
+    # Validated before anything is created, as browser_evaluator does. A
+    # rejected option should not leave a log directory and a profile behind.
+    asan_options_env(asan_options)
+    ubsan_options_env(ubsan_options)
 
     felt_port = _free_port()
     work = Path(tempfile.mkdtemp(prefix="fxe-felt-eval-"))
     log_dir = work / "logs"
     log_dir.mkdir()
+    sanitizer_env = _sanitizer_env(log_dir, asan_options, ubsan_options)
     profile = work / "felt-ui-profile"
     profile.mkdir()
     runtime_dir = work / "runtime"
@@ -848,8 +865,6 @@ async def felt_browser_evaluator(  # pragma: no cover
     settled: list[bool] = []
     try:
         endpoints = console.start()
-        asan_base = f"log_path={log_dir / 'log_ffp_asan'}:detect_leaks=0"
-        asan_base = asan_options_env(asan_options, asan_base) or asan_base
         env = {
             **os.environ,
             "MOZ_ENTERPRISE_CONSOLE_URL": endpoints.console_url,
@@ -862,7 +877,7 @@ async def felt_browser_evaluator(  # pragma: no cover
             # Caller options are layered on top, which is the same inheritance
             # again: the browser Felt spawns is where the testcase runs, so an
             # allocator option set here is what the testcase actually gets.
-            "ASAN_OPTIONS": asan_base,
+            **sanitizer_env,
             # Every enterprise build brands itself `firefoxenterprise`, and
             # XREUserRunTimeDir is /run/user/<uid>/<remoting name>/. Two
             # instances therefore share one runtime directory and fight over one
@@ -1247,6 +1262,54 @@ def _settle_report(log_dir: Path, timeout: float = _REPORT_CLOSE_TIMEOUT_S) -> b
     if not reports:
         return True
     return wait_on_files(reports, poll_rate=0.25, timeout=timeout)
+
+
+def _sanitizer_env(
+    log_dir: Path,
+    asan_options: dict[str, str | int | bool] | None,
+    ubsan_options: dict[str, str | int | bool] | None,
+) -> dict[str, str]:
+    """The `*SAN_OPTIONS` to launch the Felt UI with.
+
+    This used to be one hand-written line -- `log_path` and `detect_leaks=0`
+    -- which left every other flag at its runtime default. Two of those
+    defaults lose crashes outright: `handle_abort` is 0, so SIGABRT writes no
+    report and a `MOZ_CRASH` or release assertion reads as a clean run, and
+    `handle_sigill` is 0. UBSan was not configured at all, so its diagnostics
+    went to stderr where nothing looks for a crash.
+
+    FFpuppet already assembles this for the browser it launches, so the same
+    function builds it here: a crash class is then detected under this
+    evaluator exactly when it is detected under `browser_evaluator`, instead
+    of depending on which one the agent happened to use. Every sanitizer gets
+    the same `log_path` base, which is why one glob finds the reports.
+
+    Args:
+        log_dir: Where the reports should be written.
+        asan_options: Caller ASan options, applied first so FFpuppet's
+            defaults fill in around them rather than over them.
+        ubsan_options: Caller UBSan options, the same way.
+
+    Returns:
+        Only the `*SAN_OPTIONS` entries, to be merged into the launch
+        environment.
+
+    Raises:
+        ValueError: A caller option is not allowed or is malformed.
+    """
+    base = dict(os.environ)
+    asan = asan_options_env(asan_options, base.get("ASAN_OPTIONS"))
+    if asan is not None:
+        base["ASAN_OPTIONS"] = asan
+    ubsan = ubsan_options_env(ubsan_options, base.get("UBSAN_OPTIONS"))
+    if ubsan is not None:
+        base["UBSAN_OPTIONS"] = ubsan
+    # symbolize=True, unlike FFpuppet on Linux. It symbolizes out of process
+    # afterwards and so turns in-process symbolizing off; nothing here does,
+    # and the runtime default is on, so passing its value would silently
+    # replace symbolized frames with bare addresses.
+    env = _configure_sanitizers(base, log_dir / "log_ffp_asan", symbolize=True)
+    return {name: value for name, value in env.items() if name.endswith("SAN_OPTIONS")}
 
 
 def _report_settled(log_dir: Path, settled: list[bool]) -> bool | None:

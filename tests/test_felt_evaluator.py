@@ -35,6 +35,7 @@ from fx_audit_mcp.felt.evaluator import (
     _reject_reserved_prefs,
     _report_settled,
     _require_enterprise_build,
+    _sanitizer_env,
     _settle_report,
     _stage,
     _submit_idp_form,
@@ -135,6 +136,93 @@ class TestAsanOptions:
         """log_path is how crashes are found here, so overriding it is refused."""
         with pytest.raises(ValueError, match="not allowed: log_path"):
             asan_options_env({"log_path": "/tmp/elsewhere"}, "detect_leaks=0")
+
+
+class TestSanitizerEnvironment:
+    """Felt must detect the crash classes browser_evaluator detects.
+
+    The environment used to be one hand-written line -- `log_path` and
+    `detect_leaks=0` -- leaving every other flag at its runtime default.
+    Two of those defaults lose crashes: `handle_abort` is 0, so SIGABRT
+    writes no report and a `MOZ_CRASH` or release assertion reads as a clean
+    run, and `handle_sigill` is 0. UBSan was not configured at all. Verified
+    against the clang 22 runtime: an `abort()` under the old options wrote no
+    report file, and wrote a full ABRT report with `handle_abort=true`.
+    """
+
+    def _opts(self, env: dict[str, str], name: str) -> dict[str, str]:
+        """`A=1:B=2` -> dict, for the one variable named."""
+        return dict(
+            entry.split("=", 1) for entry in env[name].split(":") if "=" in entry
+        )
+
+    def test_a_signal_that_wrote_no_report_now_writes_one(self, tmp_path: Path) -> None:
+        """The whole reason for this: SIGABRT and SIGILL must be reported."""
+        asan = self._opts(_sanitizer_env(tmp_path, None, None), "ASAN_OPTIONS")
+        assert asan["handle_abort"] == "true"
+        assert asan["handle_sigill"] == "true"
+
+    def test_ubsan_is_configured_at_all(self, tmp_path: Path) -> None:
+        """A UBSan diagnostic went to stderr, where nothing looks for a crash."""
+        env = _sanitizer_env(tmp_path, None, None)
+        ubsan = self._opts(env, "UBSAN_OPTIONS")
+        assert ubsan["print_stacktrace"] == "1"
+        assert ubsan["report_error_type"] == "1"
+
+    def test_every_sanitizer_writes_to_the_one_path_the_run_watches(
+        self, tmp_path: Path
+    ) -> None:
+        """One glob finds the reports because one log_path base is shared."""
+        env = _sanitizer_env(tmp_path, None, None)
+        expected = f"'{tmp_path / 'log_ffp_asan'}'"
+        for name in ("ASAN_OPTIONS", "UBSAN_OPTIONS", "TSAN_OPTIONS"):
+            assert self._opts(env, name)["log_path"] == expected
+
+    def test_symbolization_stays_on(self, tmp_path: Path) -> None:
+        """ffpuppet defaults this off on Linux and symbolizes out of process.
+
+        Nothing here does, and the runtime default is on, so taking its
+        default would have swapped symbolized frames for bare addresses.
+        """
+        assert (
+            self._opts(_sanitizer_env(tmp_path, None, None), "ASAN_OPTIONS")[
+                "symbolize"
+            ]
+            == "1"
+        )
+
+    def test_caller_options_win_over_the_defaults(self, tmp_path: Path) -> None:
+        """Defaults fill in around the caller's options, not over them."""
+        env = _sanitizer_env(
+            tmp_path,
+            {"detect_stack_use_after_return": 0, "quarantine_size_mb": 0},
+            {"fast_unwind_on_fatal": 1},
+        )
+        asan = self._opts(env, "ASAN_OPTIONS")
+        assert asan["detect_stack_use_after_return"] == "0"
+        assert asan["quarantine_size_mb"] == "0"
+        assert self._opts(env, "UBSAN_OPTIONS")["fast_unwind_on_fatal"] == "1"
+
+    def test_a_rejected_option_never_reaches_the_environment(
+        self, tmp_path: Path
+    ) -> None:
+        """log_path is how crashes are found here, so overriding it is refused."""
+        with pytest.raises(ValueError, match="not allowed: log_path"):
+            _sanitizer_env(tmp_path, {"log_path": "/tmp/elsewhere"}, None)
+
+    def test_only_sanitizer_variables_are_returned(self, tmp_path: Path) -> None:
+        """The caller merges this into its own env; it must not carry the rest."""
+        env = _sanitizer_env(tmp_path, None, None)
+        assert env
+        assert all(name.endswith("SAN_OPTIONS") for name in env)
+
+    def test_the_ubsan_signature_matches_browser_evaluator(self) -> None:
+        stock = inspect.signature(browser_evaluator).parameters["ubsan_options"]
+        felt = inspect.signature(felt_browser_evaluator).parameters["ubsan_options"]
+        assert felt.default is None
+        assert felt.default == stock.default
+        assert felt.kind == stock.kind
+        assert felt.annotation == stock.annotation
 
 
 class TestMarionettePortTimeout:
