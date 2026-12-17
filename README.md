@@ -10,6 +10,7 @@ Pydantic return types suitable for use with LLM agent frameworks.
 | Tool | Description |
 |------|-------------|
 | `browser_evaluator` | Run a multi-file testcase in ASAN Firefox via grizzly replay, detect crashes |
+| `android_browser_evaluator` | Run a testcase in ASAN GeckoView (Fenix) on a connected Android device; opt-in, see [Firefox on Android](#firefox-on-android) |
 | `package_testcase` | Bundle a testcase directory with prefs and env into a grizzly TestCase |
 | `js_shell_evaluator` | Run a JS testcase in the SpiderMonkey shell, detect crashes and sanitizer output |
 | `nss_gtest_evaluator` | Run an NSS GTest and report any ASan crash |
@@ -120,6 +121,53 @@ agent = Agent(
 )
 ```
 
+## Firefox on Android
+
+`android_browser_evaluator` runs a testcase in an ASAN GeckoView (Fenix) build
+on an Android device that is already running. The device and APK are set up
+outside the tool with fxpoppet. The MCP server only registers the tool when
+`FX_AUDIT_ENABLE_ANDROID` is set (step 4).
+
+1. Download the SDK and system image, then boot the emulator. The emulator
+   needs `/dev/kvm`, so run this on a host where KVM is available. The boot
+   command blocks while the emulator runs:
+
+   ```bash
+   fxpoppet-emulator --no-launch
+   fxpoppet-emulator --headless --skip-dl
+   ```
+
+2. Fetch the ASAN GeckoView APK and prepare it on the device:
+
+   ```bash
+   fuzzfetch --os Android --cpu x86_64 --asan -n gv
+   fxpoppet --prep gv/target.apk
+   ```
+
+3. Fetch `llvm-symbolizer`, which fxpoppet uses on the host to symbolize ASAN
+   reports. The `--target llvm-symbolizer` option exists only on fuzzfetch's
+   unreleased `llvm-symbolizer` branch, not in 16.1.0, so install that branch
+   until it is released:
+
+   ```bash
+   pip install git+https://github.com/MozillaSecurity/fuzzfetch@llvm-symbolizer
+   fuzzfetch --target llvm-symbolizer -n llvm
+   export LLVM_SYMBOLIZER_PATH=$PWD/llvm/llvm-symbolizer
+   ```
+
+   Any host llvm-symbolizer works: point `LLVM_SYMBOLIZER_PATH` (or
+   `ASAN_SYMBOLIZER_PATH`) at it, or put it on `PATH`.
+
+4. Start the server with Android enabled (`ANDROID_SERIAL` is needed when more
+   than one device is connected):
+
+   ```bash
+   FX_AUDIT_ENABLE_ANDROID=1 fx-audit-mcp
+   ```
+
+Sanitizer options on the device are fixed by fxpoppet, so the tool takes no
+ASAN or UBSAN options.
+
 ## Environment Variables
 
 | Variable | Used by | Description |
@@ -127,6 +175,9 @@ agent = Agent(
 | `BUGZILLA_API_KEY` | `fx-audit-bugzilla-mcp` | Required; your Bugzilla API key |
 | `BUGZILLA_URL` | `fx-audit-bugzilla-mcp` | Bugzilla REST base URL (default: Mozilla's) |
 | `FIREFOX_SOURCE_ROOT` | `fx-audit-build-firefox` | Default `--firefox-dir` for the CLI entry point |
+| `FX_AUDIT_ENABLE_ANDROID` | `fx-audit-mcp` | When non-empty, registers `android_browser_evaluator` |
+| `ANDROID_SERIAL` | `android_browser_evaluator` | Device to use; required with several devices. A `host:port` serial is `adb connect`ed first |
+| `LLVM_SYMBOLIZER_PATH` | `android_browser_evaluator` | llvm-symbolizer for ASAN reports; `PATH` is searched if unset |
 
 ## Crash Detection
 
@@ -146,6 +197,8 @@ meaningful to a client sharing a filesystem with the server.
   `AddressSanitizer`/`UndefinedBehaviorSanitizer` in stderr. JS errors (positive
   exit codes) are not treated as crashes. Crash diagnostics arrive on stderr,
   so on a crash `crashdata` names that same stderr file.
+- **android_browser_evaluator**: Same results as `browser_evaluator`. The ASAN
+  report is `log_asan.txt` in `crashdata`.
 - **nss_gtest_evaluator**: Detects `AddressSanitizer` in stdout or stderr, and
   `crashdata` names whichever of those files carried the report.
 

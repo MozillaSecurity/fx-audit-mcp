@@ -12,9 +12,11 @@ import pytest
 from grizzly.common import storage as grizzly_storage
 from grizzly.common import utils as grizzly_utils
 from grizzly.target import TargetLaunchTimeout
+from grizzly.target.fenix_target import FenixTarget
 from grizzly.target.firefox_target import FirefoxTarget
 from pytest_mock import MockerFixture
 
+from fx_audit_mcp.android_browser_evaluator import _FxAuditFenixTarget
 from fx_audit_mcp.browser_evaluator import (
     PREF_BLOCKLIST_ENV,
     _build_testcase,
@@ -99,6 +101,13 @@ class TestCategorizeLogs:
             crashdata=[str(tmp_path / "log_asan.txt")],
         )
 
+    def test_logcat_routes_to_stdout(self, tmp_path: Path) -> None:
+        """The Android logcat capture is routed to stdout, not crashdata."""
+        (tmp_path / "log_logcat.txt").write_text("I/GeckoConsole: hello")
+        assert _categorize_logs(tmp_path) == CrashLogPaths(
+            stderr=[], stdout=[str(tmp_path / "log_logcat.txt")], crashdata=[]
+        )
+
     def test_multiple_files_in_one_category_sorted(self, tmp_path: Path) -> None:
         """One asan log per crashing process, listed in sorted path order."""
         for name in ("log_ffp_asan_222.txt", "log_ffp_asan_111.txt"):
@@ -130,16 +139,21 @@ def test_target_supports_report_size_limit() -> None:
     assert "report_size_limit" in params
 
 
+@pytest.mark.parametrize(
+    ("target_cls", "base_cls"),
+    [(_FxAuditFirefoxTarget, FirefoxTarget), (_FxAuditFenixTarget, FenixTarget)],
+)
 @pytest.mark.parametrize("was_idle", [True, False])
 def test_hang_flag_records_only_a_busy_hang(
-    mocker: MockerFixture, was_idle: bool
+    mocker: MockerFixture,
+    target_cls: type,
+    base_cls: type,
+    was_idle: bool,
 ) -> None:
-    """The hang flag follows the browser's CPU state, not the time limit."""
-    target = _FxAuditFirefoxTarget.__new__(_FxAuditFirefoxTarget)
+    """The hang flag follows the target's CPU state, not the time limit."""
+    target = target_cls.__new__(target_cls)
     target.hang_detected = False
-    handle_hang = mocker.patch.object(
-        FirefoxTarget, "handle_hang", return_value=was_idle
-    )
+    handle_hang = mocker.patch.object(base_cls, "handle_hang", return_value=was_idle)
 
     assert target.handle_hang(ignore_timeout=True) is was_idle
 
@@ -557,7 +571,7 @@ class TestBrowserEvaluator:
         temp_root = tmp_path / "tmp"
         temp_root.mkdir()
         monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
-        with pytest.raises(TimeoutError, match="failed to launch"):
+        with pytest.raises(TimeoutError, match=r"failed to launch: timed out$"):
             await browser_evaluator(
                 file_paths={"test.html": testcase_file},
                 entry_point="test.html",
@@ -569,7 +583,8 @@ class TestBrowserEvaluator:
     async def test_launch_timeout_with_report_names_log_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
     ) -> None:
-        """A launch timeout with logs but no crashdata keeps and names the log dir."""
+        """A launch timeout with logs but no crashdata keeps and names the log dir,
+        and keeps the target's reason for the failure."""
         firefox_binary = tmp_path / "firefox"
         firefox_binary.touch()
         testcase_file = tmp_path / "test.html"
@@ -585,7 +600,9 @@ class TestBrowserEvaluator:
         mocker.patch.object(be_module, "_FxAuditFirefoxTarget", return_value=target)
         mocker.patch.object(be_module, "Sapphire")
         replay = mocker.patch.object(be_module, "ReplayManager").return_value
-        replay.__enter__.return_value.run.side_effect = TargetLaunchTimeout
+        replay.__enter__.return_value.run.side_effect = TargetLaunchTimeout(
+            "Unsupported package"
+        )
 
         temp_root = tmp_path / "tmp"
         temp_root.mkdir()
@@ -598,6 +615,7 @@ class TestBrowserEvaluator:
             )
         (log_dir,) = temp_root.glob(f"{LOG_DIR_PREFIX}*")
         assert str(log_dir) in str(excinfo.value)
+        assert "Unsupported package" in str(excinfo.value)
         assert (log_dir / "log_stderr.txt").read_text() == "launch diagnostics"
 
     @staticmethod

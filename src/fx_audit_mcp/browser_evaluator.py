@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
     from grizzly.common.report import Report
+    from grizzly.target import Target
+
+    from .android_browser_evaluator import _FxAuditFenixTarget
 
 
 IGNORED_SIGNATURES_DIR = Path(__file__).parent / "ignored_signatures"
@@ -334,12 +337,155 @@ def _categorize_logs(log_dir: Path) -> CrashLogPaths:
         log_name = path.name.lower()
         if "stderr" in log_name:
             paths["stderr"].append(str(path))
-        elif "stdout" in log_name:
+        elif "stdout" in log_name or "logcat" in log_name:
             paths["stdout"].append(str(path))
         else:
             paths["crashdata"].append(str(path))
 
     return CrashLogPaths(**paths)
+
+
+def _add_prefs_asset(target: Target, prefs: dict[str, str | int | bool] | None) -> None:
+    """Generate prefs.js from the prefpicker template and add it to *target*.
+
+    The template is layered with *prefs* (caller values win). The file is only
+    staged as an asset; the caller must still call ``target.process_assets()``.
+
+    Args:
+        target: Target whose asset manager receives the generated prefs.js.
+        prefs: Custom prefs to layer on top of the template, or None.
+    """
+    with tempfile.TemporaryDirectory(prefix="fx_audit_prefs_") as prefs_dir:
+        prefs_path = Path(prefs_dir) / "prefs.js"
+        template = PrefPicker.lookup_template("browser-fuzzing.yml")
+        assert template is not None
+        PrefPicker.load_template(template).create_prefsjs(
+            prefs_path,
+            variant="code-review",
+            additional_prefs=prefs,
+        )
+        target.asset_mgr.add("prefs", prefs_path)
+
+
+def _replay(
+    target: _FxAuditFirefoxTarget | _FxAuditFenixTarget,
+    testcase: TestCase,
+    timeout: int,
+) -> BrowserCrashInfo:
+    """Run *testcase* against a prepared *target* and build its crash result.
+
+    Shared by browser_evaluator and android_browser_evaluator. The target must
+    already have its environment and assets set up. The log directory is a
+    fresh temporary directory owned by the caller on return.
+
+    Args:
+        target: Prepared target to launch and drive.
+        testcase: Testcase to replay.
+        timeout: Run window in seconds.
+
+    Returns:
+        BrowserCrashInfo for the run.
+
+    Raises:
+        TimeoutError: The target failed to launch. The message carries the
+            target's reason (on Android, fxpoppet's launch error).
+    """
+    # Removed below only if it ends up empty - otherwise the caller owns it.
+    log_dir = Path(tempfile.mkdtemp(prefix=LOG_DIR_PREFIX))
+
+    results = []
+    try:
+        with Sapphire(auto_close=1, timeout=timeout) as server:
+            target.reverse(server.port, server.port)
+            with ReplayManager(
+                ignore=frozenset(),
+                server=server,
+                target=target,
+                ignore_signatures=_load_ignored_signatures(),
+                use_harness=False,
+            ) as replay:
+                try:
+                    results = replay.run(
+                        testcases=[testcase],
+                        time_limit=timeout,
+                        expect_hang=False,
+                        idle_threshold=_IDLE_THRESHOLD,
+                        # Hold the first idle poll until the time limit is up.
+                        # Sapphire tests the idle callback before the deadline,
+                        # so polling any sooner ends the run at that poll
+                        # instead: a testcase that waits before triggering its
+                        # bug (a timer, a slow load) would be closed as a clean
+                        # run having never reached it, whatever the timeout.
+                        idle_delay=timeout,
+                    )
+                except TargetLaunchTimeout as exc:
+                    # Keep the target's reason: on Android it is the only clue
+                    # why fxpoppet refused (unsupported package, app already
+                    # running, bad prefs), none of which is a slow launch.
+                    reason = f"Firefox failed to launch: {str(exc) or 'timed out'}"
+                    if target.launch_timeout_report is None:
+                        raise TimeoutError(reason) from None
+                    copytree(
+                        target.launch_timeout_report.path,
+                        log_dir,
+                        dirs_exist_ok=True,
+                    )
+                    log_paths = _categorize_logs(log_dir)
+                    # A child process (content/GPU/etc.) can crash with ASAN
+                    # while the parent stays alive and the bootstrap times out.
+                    # Test file size rather than the crash PIDs: UBSAN reports
+                    # carry no ==pid==ERROR: marker, so a PID scan would miss
+                    # them here.
+                    if any(Path(path).stat().st_size for path in log_paths.crashdata):
+                        return BrowserCrashInfo(
+                            crashed=True,
+                            timed_out=False,
+                            **_crashed_process_fields(log_paths, target.parent_pid),
+                            logs=log_paths,
+                        )
+                    # The copied launch logs are the only diagnostics for this
+                    # failure; hand the caller their location, as with any
+                    # returned log dir, rather than stranding the directory.
+                    raise TimeoutError(
+                        f"{reason}; launch logs are in {log_dir}"
+                    ) from None
+
+        if not results:
+            target.save_logs(log_dir)
+            return BrowserCrashInfo(
+                crashed=False,
+                # A hang that produced no report (idle hang, or any hang on
+                # non-Linux) still timed out; only the flag records it.
+                timed_out=target.hang_detected,
+                logs=_categorize_logs(log_dir),
+            )
+
+        result_obj = results[0]
+        # Copy before the finally block rmtree()s the report dir.
+        copytree(result_obj.report.path, log_dir, dirs_exist_ok=True)
+        log_paths = _categorize_logs(log_dir)
+        if result_obj.report.is_hang:
+            return BrowserCrashInfo(
+                crashed=False,
+                timed_out=True,
+                logs=log_paths,
+            )
+        return BrowserCrashInfo(
+            crashed=True,
+            timed_out=False,
+            **_crashed_process_fields(log_paths, target.parent_pid),
+            logs=log_paths,
+        )
+
+    finally:
+        testcase.cleanup()
+        if target.launch_timeout_report is not None:
+            target.launch_timeout_report.cleanup()
+        target.cleanup()
+        for result_obj in results:
+            result_obj.report.cleanup()
+        if not any(log_dir.iterdir()):
+            log_dir.rmdir()
 
 
 async def package_testcase(
@@ -570,112 +716,9 @@ async def browser_evaluator(  # pragma: no cover
     # Always generate prefs.js from the prefpicker template, plus any
     # user-supplied custom prefs on top. These are set on the target profile
     # (not the testcase) so they don't appear in testcase dump output.
-    with tempfile.TemporaryDirectory(prefix="fx_audit_prefs_") as prefs_dir:
-        prefs_path = Path(prefs_dir) / "prefs.js"
-        template = PrefPicker.lookup_template("browser-fuzzing.yml")
-        assert template is not None
-        PrefPicker.load_template(template).create_prefsjs(
-            prefs_path,
-            variant="code-review",
-            additional_prefs=prefs,
-        )
-        target.asset_mgr.add("prefs", prefs_path)
+    _add_prefs_asset(target, prefs)
 
     # Process assets (prefs, etc.) - required for Firefox to launch properly
     target.process_assets()
 
-    # Removed below only if it ends up empty - otherwise the caller owns it.
-    log_dir = Path(tempfile.mkdtemp(prefix=LOG_DIR_PREFIX))
-
-    results = []
-    try:
-        with Sapphire(auto_close=1, timeout=timeout) as server:
-            target.reverse(server.port, server.port)
-            with ReplayManager(
-                ignore=frozenset(),
-                server=server,
-                target=target,
-                ignore_signatures=_load_ignored_signatures(),
-                use_harness=False,
-            ) as replay:
-                try:
-                    results = replay.run(
-                        testcases=[testcase],
-                        time_limit=timeout,
-                        expect_hang=False,
-                        idle_threshold=_IDLE_THRESHOLD,
-                        # Hold the first idle poll until the time limit is up.
-                        # Sapphire tests the idle callback before the deadline,
-                        # so polling any sooner ends the run at that poll
-                        # instead: a testcase that waits before triggering its
-                        # bug (a timer, a slow load) would be closed as a clean
-                        # run having never reached it, whatever the timeout.
-                        idle_delay=timeout,
-                    )
-                except TargetLaunchTimeout:
-                    if target.launch_timeout_report is None:
-                        raise TimeoutError(
-                            "Firefox failed to launch within the timeout"
-                        ) from None
-                    copytree(
-                        target.launch_timeout_report.path,
-                        log_dir,
-                        dirs_exist_ok=True,
-                    )
-                    log_paths = _categorize_logs(log_dir)
-                    # A child process (content/GPU/etc.) can crash with ASAN
-                    # while the parent stays alive and the bootstrap times out.
-                    # Test file size rather than the crash PIDs: UBSAN reports
-                    # carry no ==pid==ERROR: marker, so a PID scan would miss
-                    # them here.
-                    if any(Path(path).stat().st_size for path in log_paths.crashdata):
-                        return BrowserCrashInfo(
-                            crashed=True,
-                            timed_out=False,
-                            **_crashed_process_fields(log_paths, target.parent_pid),
-                            logs=log_paths,
-                        )
-                    # The copied launch logs are the only diagnostics for this
-                    # failure; hand the caller their location, as with any
-                    # returned log dir, rather than stranding the directory.
-                    raise TimeoutError(
-                        "Firefox failed to launch within the timeout; "
-                        f"launch logs are in {log_dir}"
-                    ) from None
-
-        if not results:
-            target.save_logs(log_dir)
-            return BrowserCrashInfo(
-                crashed=False,
-                # A hang that produced no report (idle hang, or any hang on
-                # non-Linux) still timed out; only the flag records it.
-                timed_out=target.hang_detected,
-                logs=_categorize_logs(log_dir),
-            )
-
-        result_obj = results[0]
-        # Copy before the finally block rmtree()s the report dir.
-        copytree(result_obj.report.path, log_dir, dirs_exist_ok=True)
-        log_paths = _categorize_logs(log_dir)
-        if result_obj.report.is_hang:
-            return BrowserCrashInfo(
-                crashed=False,
-                timed_out=True,
-                logs=log_paths,
-            )
-        return BrowserCrashInfo(
-            crashed=True,
-            timed_out=False,
-            **_crashed_process_fields(log_paths, target.parent_pid),
-            logs=log_paths,
-        )
-
-    finally:
-        testcase.cleanup()
-        if target.launch_timeout_report is not None:
-            target.launch_timeout_report.cleanup()
-        target.cleanup()
-        for result_obj in results:
-            result_obj.report.cleanup()
-        if not any(log_dir.iterdir()):
-            log_dir.rmdir()
+    return _replay(target, testcase, timeout)

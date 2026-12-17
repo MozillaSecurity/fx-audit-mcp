@@ -10,6 +10,7 @@ with ASAN.
 src/fx_audit_mcp/          # Main package
   __init__.py                  # Public API re-exports
   models.py                    # Pydantic return types (BrowserCrashInfo, BuildResult, ...)
+  android_browser_evaluator.py # Run testcase in ASAN GeckoView on a device (FenixTarget)
   browser_evaluator.py         # Run testcase in ASAN Firefox via grizzly
   js_shell_evaluator.py        # Run testcase in SpiderMonkey JS shell
   nss_gtest_evaluator.py       # Run NSS GTest under ASAN
@@ -23,6 +24,7 @@ src/fx_audit_mcp/          # Main package
     shutdown_hang_abort.json
 tests/                         # Unit tests (mirrors src layout by tool file)
   conftest.py
+  test_android_browser_evaluator.py
   test_browser_evaluator.py
   test_build_firefox.py
   test_build_nss.py
@@ -50,8 +52,9 @@ tests/                         # Unit tests (mirrors src layout by tool file)
   their paths rather than the contents, which the caller owns and must clean
   up. The build tools return a `LogPaths` of stderr/stdout; the evaluators
   return a `CrashLogPaths`, which adds crashdata, so a build never advertises
-  a crash field it cannot populate. `browser_evaluator` categorizes the files
-  grizzly emitted (`_categorize_logs`); the build tools write their captured
+  a crash field it cannot populate. `browser_evaluator` (and
+  `android_browser_evaluator`, through the shared `_replay`) categorizes the
+  files grizzly emitted (`_categorize_logs`); the build tools write their captured
   streams through `logs.write_logs`; the JS shell and NSS gtest evaluators run
   through `process_runner.run`, which points the process's stdout/stderr
   straight at the log files. All are byte-for-byte and never truncated.
@@ -72,8 +75,8 @@ tests/                         # Unit tests (mirrors src layout by tool file)
   already hands it each chunk, so it could write as it reads.
 - Tools report the subprocess exit status as `exit_code` rather than narrating
   it in prose; a negative value means killed by that signal. `browser_evaluator`
-  is the exception and has no `exit_code`: grizzly owns the process, so there is
-  no exit status to report.
+  and `android_browser_evaluator` are the exception and have no `exit_code`:
+  grizzly owns the process, so there is no exit status to report.
 - A run that hits its time limit is a result, not an error: the evaluators
   return `timed_out: true` with the logs. `timed_out` and `crashed` are
   independent: the JS shell and NSS gtest evaluators still report a crash on a
@@ -82,15 +85,17 @@ tests/                         # Unit tests (mirrors src layout by tool file)
   it and then hang). They judge a timeout on the report's closing
   `SUMMARY:` line rather than any mention of the sanitizer, since a kill can
   cut a report off mid-stack. The exit code is ignored on a timeout: it is the
-  kill signal, not a fault. `browser_evaluator` never reports both, since a
-  timed-out browser is aborted and its report is a hang.
+  kill signal, not a fault. `browser_evaluator` and
+  `android_browser_evaluator` never report both, since a timed-out browser is
+  aborted and its report is a hang.
 - Long-running tools should stream subprocess output through `ctx` when a
   request context is available and capture the output for their return model;
   without a context, they should write output directly to stdout/stderr.
 - `browser_evaluator` loads `ignored_signatures/*.json` (FuzzManager format) at
   call time to suppress common noise crashes (e.g. shutdown hangs).
-- The execution tools (browser/JS shell/NSS gtest/Firefox/NSS build) are also
-  exported from `fx_audit_mcp` for direct use (e.g. as pydantic-ai tools).
+  `android_browser_evaluator` uses the same signatures, through `_replay`.
+- The execution tools (browser/Android/JS shell/NSS gtest/Firefox/NSS build) are
+  also exported from `fx_audit_mcp` for direct use (e.g. as pydantic-ai tools).
 - `browser_evaluator`, `js_shell_evaluator` and `package_testcase` take
   `asan_options`, merged over the environment's `ASAN_OPTIONS` with the
   caller's keys winning. Only the allocator-shaping options in
@@ -105,6 +110,14 @@ tests/                         # Unit tests (mirrors src layout by tool file)
   report, and the default unwinder can fault on an unmapped program counter
   and end that report after its header. Both parameters default to unset and
   then leave the environment untouched.
+- `android_browser_evaluator` runs grizzly's `FenixTarget` against a device that
+  is already running (`ANDROID_SERIAL`; a `host:port` serial is `adb connect`ed
+  first). The device and APK are prepared out of band with fxpoppet
+  (`fxpoppet-emulator`, `fxpoppet --prep`). It shares `_replay` with
+  `browser_evaluator` and takes no asan/ubsan options, since fxpoppet fixes the
+  device's sanitizer options. fxpoppet symbolizes ASAN on the host with
+  llvm-symbolizer (`LLVM_SYMBOLIZER_PATH` or `PATH`). The tool is registered only
+  when `FX_AUDIT_ENABLE_ANDROID` is set.
 - Don't introduce thin private wrappers around a public function (or vice
   versa) when one call site does all the work — inline.
 

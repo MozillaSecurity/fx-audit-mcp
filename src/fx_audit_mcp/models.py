@@ -43,7 +43,8 @@ class CrashLogPaths(LogPaths):
 
 
 class BrowserCrashInfo(ToolModel):
-    """Result of running a testcase under Firefox via browser_evaluator."""
+    """Result of running a testcase under Firefox via browser_evaluator or
+    android_browser_evaluator."""
 
     crashed: bool
     """True if the testcase triggered a crash."""
@@ -53,8 +54,9 @@ class BrowserCrashInfo(ToolModel):
     the time limit expired."""
 
     logs: CrashLogPaths
-    """Paths to the run's stderr/stdout/crashdata log files. The ASAN report is
-    in crashdata (log_ffp_asan_<pid>.txt), not stderr."""
+    """Paths to the run's stderr/stdout/crashdata log files. The desktop ASAN
+    report is in crashdata (log_ffp_asan_<pid>.txt), not stderr; the Android
+    ASAN report is log_asan.txt in crashdata."""
 
     crashed_parent: bool | None = None
     """True if the crash occurred in the parent process."""

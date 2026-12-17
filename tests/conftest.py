@@ -50,6 +50,20 @@ def contained_tempdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def testcase_file(tmp_path: Path) -> Path:
+    path = tmp_path / "test.html"
+    path.write_text("<html></html>")
+    return path
+
+
+@pytest.fixture
+def apk(tmp_path: Path) -> Path:
+    path = tmp_path / "target.apk"
+    path.touch()
+    return path
+
+
+@pytest.fixture
 def js_binary(tmp_path: Path) -> Path:
     binary = tmp_path / "js"
     binary.touch()

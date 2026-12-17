@@ -759,6 +759,7 @@ source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
     { name = "fuzzmanager" },
+    { name = "fxpoppet" },
     { name = "grizzly-framework" },
     { name = "prefpicker" },
     { name = "pydantic" },
@@ -782,6 +783,7 @@ dev = [
 requires-dist = [
     { name = "fastmcp", specifier = ">=3.0.0" },
     { name = "fuzzmanager", specifier = ">=0.9.1" },
+    { name = "fxpoppet", specifier = ">=1.2.0" },
     { name = "grizzly-framework", specifier = ">=1.3.0" },
     { name = "prefpicker", specifier = ">=2.25.0" },
     { name = "pydantic", specifier = ">=2.7" },
@@ -803,7 +805,7 @@ dev = [
 
 [[package]]
 name = "fxpoppet"
-version = "0.4.1"
+version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ffpuppet" },
@@ -811,9 +813,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "xvfbwrapper" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/f4/eb56d0dbfd68ae70ec6a088589c998d49bfba2d5917c836a33f1d448d576/fxpoppet-0.4.1.tar.gz", hash = "sha256:edb3565f89f65385683661c45cc0b61ae33364406cb9bd52e71ae6d80884ae76", size = 44912, upload-time = "2025-11-19T21:58:40.973Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/10/e5d5d0379d89a2ceddcd38323c2bf363d0736801cde04348b42cb38cf075/fxpoppet-1.2.0.tar.gz", hash = "sha256:e62a198a352b39f02e07ee896c4f20fcb75d56cd0187e375672b258bb77ec3e0", size = 51187, upload-time = "2026-12-18T16:29:03.031Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/22/70/037e1fed8c40b185c8769e137c3be2ab3c19766471462514cd09d0eb022e/fxpoppet-0.4.1-py3-none-any.whl", hash = "sha256:f8d75e5a3b128aa7e78f6a93c2c60443f163694607027809c1acb279c754aaef", size = 49288, upload-time = "2025-11-19T21:58:39.789Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/98/32eb692ace9944f0470cc2b2c4f0c377c2f1be73c9f0b948c031b858f76f/fxpoppet-1.2.0-py3-none-any.whl", hash = "sha256:4899e2977324df95cf8647024607cbce906659eef79ccd71a38b4dd37244f5d8", size = 55805, upload-time = "2026-12-18T16:29:01.847Z" },
 ]
 
 [[package]]
